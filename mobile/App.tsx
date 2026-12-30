@@ -93,6 +93,19 @@ const history = [
 
 const money = (cents: number) =>
   new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(cents / 100);
+function createBudgetAlert(category: Category, budgetCents: number, spentCents: number, threshold: 80 | 100, createdAt: string): BudgetAlert {
+  return {
+    id: `${currentMonthKey()}-${category.id}-${threshold}`,
+    categoryId: category.id,
+    kind: threshold === 100 ? 'overspent' : 'threshold',
+    title: threshold === 100 ? `${category.name} is over budget` : `${category.name} reached 80%`,
+    message: threshold === 100
+      ? `${category.name} is ${money(spentCents - budgetCents)} above its monthly budget.`
+      : `You’ve used ${Math.floor(spentCents / budgetCents * 100)}% of this month’s ${category.name.toLowerCase()} budget.`,
+    createdAt,
+    readAt: null,
+  };
+}
 const uid = () => `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
 const isPreview = Platform.OS === 'web' && new URLSearchParams(window.location.search).get('preview') === '1';
 const previewScreen = Platform.OS === 'web'
@@ -352,18 +365,14 @@ function App() {
     const category = data.categories.find((item) => item.id === selectedCategory);
     const before = category ? categorySpent(data, selectedCategory, false) : 0;
     const after = before + amountCents;
+    const existingAlertIds = new Set(data.alerts.map((alert) => alert.id));
     const newAlerts: BudgetAlert[] = category && category.budgetCents > 0
-      ? ([80, 100] as const).filter((threshold) => before < category.budgetCents * threshold / 100 && after >= category.budgetCents * threshold / 100).map((threshold) => ({
-          id: `${currentMonthKey()}-${category.id}-${threshold}`,
-          categoryId: category.id,
-          kind: threshold === 100 ? 'overspent' as const : 'threshold' as const,
-          title: threshold === 100 ? `${category.name} is over budget` : `${category.name} reached 80%`,
-          message: threshold === 100
-            ? `${category.name} is ${money(after - category.budgetCents)} above its monthly budget.`
-            : `You’ve used ${Math.floor(after / category.budgetCents * 100)}% of this month’s ${category.name.toLowerCase()} budget.`,
-          createdAt,
-          readAt: null,
-        }))
+      ? ([80, 100] as const)
+        .filter((threshold) => threshold === 80
+          ? before < category.budgetCents * 0.8 && after >= category.budgetCents * 0.8
+          : before <= category.budgetCents && after > category.budgetCents)
+        .map((threshold) => createBudgetAlert(category, category.budgetCents, after, threshold, createdAt))
+        .filter((alert) => !existingAlertIds.has(alert.id))
       : [];
     const next: AppData = {
       ...data,
@@ -408,10 +417,24 @@ function App() {
   function updateBudget(category: Category) {
     const cents = Math.round(Number((editingBudgets[category.id] ?? `${category.budgetCents / 100}`).replace(',', '.')) * 100);
     if (!Number.isFinite(cents) || cents <= 0) return;
-    setData((current) => ({
-      ...current,
-      categories: current.categories.map((item) => item.id === category.id ? { ...item, budgetCents: cents } : item),
-    }));
+    setData((current) => {
+      const existingCategory = current.categories.find((item) => item.id === category.id);
+      if (!existingCategory) return current;
+      const spent = categorySpent(current, category.id, isPreview);
+      const crossedThresholds: (80 | 100)[] = [];
+      if (spent >= cents * 0.8 && spent < existingCategory.budgetCents * 0.8) crossedThresholds.push(80);
+      if (spent > cents && spent <= existingCategory.budgetCents) crossedThresholds.push(100);
+      const alertIds = new Set(current.alerts.map((alert) => alert.id));
+      const createdAt = new Date().toISOString();
+      const newAlerts = crossedThresholds
+        .map((threshold) => createBudgetAlert({ ...existingCategory, budgetCents: cents }, cents, spent, threshold, createdAt))
+        .filter((alert) => !alertIds.has(alert.id));
+      return {
+        ...current,
+        categories: current.categories.map((item) => item.id === category.id ? { ...item, budgetCents: cents } : item),
+        alerts: [...newAlerts, ...current.alerts],
+      };
+    });
     setEditingBudgets((current) => ({ ...current, [category.id]: (cents / 100).toFixed(2) }));
   }
 
