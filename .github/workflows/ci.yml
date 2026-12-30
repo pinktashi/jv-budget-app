@@ -34,10 +34,9 @@ jobs:
         working-directory: mobile
         run: npm run lint
 
-      # There is not a dedicated automated test suite in the app yet.
-      - name: Run tests when available
+      - name: Run tests
         working-directory: mobile
-        run: npm test --if-present
+        run: npm test
 
   aws-identity:
     name: AWS identity

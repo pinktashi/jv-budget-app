@@ -55,4 +55,4 @@ The AWS identity check intentionally fails until its IAM OIDC trust relationship
 
 ## App tests
 
-The mobile project currently has no dedicated test suite. The app check runs TypeScript validation and ESLint, and it runs `npm test` automatically if a test script is added later.
+The mobile project uses Node's built-in test runner for budget threshold logic. The app check runs `npm test`, TypeScript validation, and ESLint.

@@ -1,6 +1,7 @@
 import { StatusBar } from 'expo-status-bar';
 import * as ImagePicker from 'expo-image-picker';
 import * as SQLite from 'expo-sqlite';
+import { crossedSpendThresholds, thresholdsCrossedByBudgetChange } from './budgetAlerts.mjs';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -367,10 +368,7 @@ function App() {
     const after = before + amountCents;
     const existingAlertIds = new Set(data.alerts.map((alert) => alert.id));
     const newAlerts: BudgetAlert[] = category && category.budgetCents > 0
-      ? ([80, 100] as const)
-        .filter((threshold) => threshold === 80
-          ? before < category.budgetCents * 0.8 && after >= category.budgetCents * 0.8
-          : before <= category.budgetCents && after > category.budgetCents)
+      ? crossedSpendThresholds(before, after, category.budgetCents)
         .map((threshold) => createBudgetAlert(category, category.budgetCents, after, threshold, createdAt))
         .filter((alert) => !existingAlertIds.has(alert.id))
       : [];
@@ -421,9 +419,7 @@ function App() {
       const existingCategory = current.categories.find((item) => item.id === category.id);
       if (!existingCategory) return current;
       const spent = categorySpent(current, category.id, isPreview);
-      const crossedThresholds: (80 | 100)[] = [];
-      if (spent >= cents * 0.8 && spent < existingCategory.budgetCents * 0.8) crossedThresholds.push(80);
-      if (spent > cents && spent <= existingCategory.budgetCents) crossedThresholds.push(100);
+      const crossedThresholds = thresholdsCrossedByBudgetChange(spent, existingCategory.budgetCents, cents);
       const alertIds = new Set(current.alerts.map((alert) => alert.id));
       const createdAt = new Date().toISOString();
       const newAlerts = crossedThresholds
