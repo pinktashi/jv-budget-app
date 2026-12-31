@@ -1,0 +1,171 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private household storage and invite-only Cognito access for JV Budget.
+
+Parameters:
+  HouseholdId:
+    Type: String
+    Default: primary
+    AllowedPattern: '^[a-z0-9-]{1,40}$'
+    Description: Stable internal S3 prefix for the one shared household.
+
+Resources:
+  HouseholdDataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub jv-budget-${AWS::AccountId}-${AWS::Region}
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  HouseholdDataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref HouseholdDataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt HouseholdDataBucket.Arn
+              - !Sub ${HouseholdDataBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  HouseholdUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: jv-budget-household
+      DeletionProtection: ACTIVE
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+          TemporaryPasswordValidityDays: 7
+      UserPoolTags:
+        Project: jv-budget-app
+
+  HouseholdMobileClient:
+    Type: AWS::Cognito::UserPoolClient
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolId: !Ref HouseholdUserPool
+      ClientName: jv-budget-mobile
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        RefreshToken: days
+
+  HouseholdIdentityPool:
+    Type: AWS::Cognito::IdentityPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      IdentityPoolName: jv-budget-household
+      AllowUnauthenticatedIdentities: false
+      AllowClassicFlow: false
+      CognitoIdentityProviders:
+        - ProviderName: !Sub cognito-idp.${AWS::Region}.amazonaws.com/${HouseholdUserPool}
+          ClientId: !Ref HouseholdMobileClient
+          ServerSideTokenCheck: true
+      IdentityPoolTags:
+        - Key: Project
+          Value: jv-budget-app
+
+  HouseholdAuthenticatedRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: !Sub jv-budget-${AWS::StackName}-authenticated
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: cognito-identity.amazonaws.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                cognito-identity.amazonaws.com:aud: !Ref HouseholdIdentityPool
+              ForAnyValue:StringLike:
+                cognito-identity.amazonaws.com:amr: authenticated
+      Policies:
+        - PolicyName: jv-budget-household-s3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListHouseholdPrefix
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt HouseholdDataBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - !Sub households/${HouseholdId}
+                      - !Sub households/${HouseholdId}/*
+              - Sid: ReadWriteHouseholdObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub ${HouseholdDataBucket.Arn}/households/${HouseholdId}/*
+
+  HouseholdIdentityPoolRoleAttachment:
+    Type: AWS::Cognito::IdentityPoolRoleAttachment
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      IdentityPoolId: !Ref HouseholdIdentityPool
+      Roles:
+        authenticated: !GetAtt HouseholdAuthenticatedRole.Arn
+
+Outputs:
+  HouseholdBucketName:
+    Description: Private S3 bucket for the household's shared records and receipts.
+    Value: !Ref HouseholdDataBucket
+  HouseholdId:
+    Description: Stable internal identifier used as the S3 prefix.
+    Value: !Ref HouseholdId
+  UserPoolId:
+    Value: !Ref HouseholdUserPool
+  UserPoolClientId:
+    Value: !Ref HouseholdMobileClient
+  IdentityPoolId:
+    Value: !Ref HouseholdIdentityPool

@@ -1,0 +1,62 @@
+name: Deploy AWS infrastructure
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - infra/template.yaml
+      - .github/workflows/deploy-infra.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-infrastructure-main
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy household AWS resources
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Require main branch
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "AWS infrastructure may only be deployed from refs/heads/main." >&2
+            exit 1
+          fi
+
+      - name: Require AWS deployment configuration
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_INFRA_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          if [ -z "$AWS_ROLE_ARN" ] || [ -z "$AWS_REGION" ]; then
+            echo "Set repository variables AWS_INFRA_ROLE_ARN and AWS_REGION before deployment." >&2
+            exit 1
+          fi
+
+      - name: Assume deployment role with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_INFRA_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: jv-budget-infra-${{ github.run_id }}
+
+      - name: Validate CloudFormation template
+        run: aws cloudformation validate-template --template-body file://infra/template.yaml
+
+      - name: Deploy household stack
+        run: >-
+          aws cloudformation deploy
+          --template-file infra/template.yaml
+          --stack-name jv-budget-app
+          --capabilities CAPABILITY_NAMED_IAM
+          --no-fail-on-empty-changeset

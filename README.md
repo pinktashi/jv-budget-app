@@ -15,7 +15,7 @@ By omitting Amazon API Gateway, AWS Lambda, and Amazon DynamoDB, ongoing AWS cos
       │
       ├── 2. Exchange ID Token ──────────► [ Cognito Identity Pool ] (Issues Temp AWS IAM Keys)
       │
-      └── 3. Read / Write JSON (SigV4) ──► [ Private Amazon S3 Bucket ] (Scoped to user folder)
+      └── 3. Read / Write JSON (SigV4) ──► [ Private Amazon S3 Bucket ] (Scoped to the shared household prefix)
 ```
 
 ---
@@ -23,7 +23,7 @@ By omitting Amazon API Gateway, AWS Lambda, and Amazon DynamoDB, ongoing AWS cos
 ## 2. Authentication & Data Isolation (Amazon Cognito)
 
 ### Cognito User Pool (Login & Directory)
-* **Sign-Up & Verification:** Supports `SignUp` (creates user in `UNCONFIRMED` state) followed by a 6-digit `ConfirmSignUp` verification step.
+* **Invite-Only Provisioning:** The User Pool is configured with `AllowAdminCreateUserOnly: true`; an administrator creates approved household members with `AdminCreateUser`, then those members set a permanent password and sign in.
 * **Zero-Knowledge Password Verification (SRP):** Uses the Secure Remote Password (SRP) protocol so raw passwords are never transmitted over the network; Cognito stores only a salted cryptographic verifier per user.
 * **Personal App Lockdown:** Disable public self-registration in the User Pool settings and create your personal user account once via the AWS Console or CLI (`aws cognito-idp admin-create-user`).
 
@@ -32,8 +32,8 @@ By omitting Amazon API Gateway, AWS Lambda, and Amazon DynamoDB, ongoing AWS cos
 * After sign-in, the mobile app passes its Cognito **ID Token** to the **Cognito Identity Pool**, which exchanges it for temporary, 1-hour AWS IAM credentials (`AccessKeyId`, `SecretAccessKey`, `SessionToken`).
 * The AWS/Amplify mobile SDK uses these temporary keys to sign `GetObject` / `PutObject` requests via AWS SigV4 and automatically refreshes them using the User Pool Refresh Token.
 
-### Multi-User S3 Isolation
-Every user gets a unique UUID (`sub`) in the User Pool and a unique Identity ID in the Identity Pool. All authenticated users assume a shared IAM Role whose policy enforces folder-level isolation using dynamic IAM policy variables:
+### Household S3 Access
+Every approved household member authenticates with the shared User Pool and assumes the same authenticated IAM Role. The role grants access only to the one household prefix, with no public bucket access:
 
 ```json
 {
@@ -46,7 +46,7 @@ Every user gets a unique UUID (`sub`) in the User Pool and a unique Identity ID 
         "s3:PutObject",
         "s3:DeleteObject"
       ],
-      "Resource": "arn:aws:s3:::your-private-bucket/users/${cognito-identity.amazonaws.com:sub}/*"
+      "Resource": "arn:aws:s3:::your-private-bucket/households/primary/*"
     }
   ]
 }
@@ -144,4 +144,4 @@ jobs:
 ## 5. Next Steps Checklist
 1. **Bootstrap OIDC Role:** Create the GitHub OIDC provider and `github-actions-deploy-role` in AWS.
 2. **Define Infrastructure-as-Code:** Provision the private S3 bucket, Cognito User Pool (self-registration disabled), Cognito Identity Pool, and Authenticated IAM Role.
-3. **Integrate Mobile Client:** Configure AWS Amplify or the native AWS SDK in your mobile app to sign in and read/write `users/<identity-id>/data.json`.
+3. **Integrate Mobile Client:** Configure AWS Amplify or the native AWS SDK in your mobile app to sign in and read/write the shared household prefix, such as `households/primary/data.json`.
