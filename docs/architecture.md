@@ -2,7 +2,7 @@
 
 ## Current implementation status
 
-The current app is a UI and local persistence prototype. On-device budgets, expenses, and in-app alerts use SQLite; the web preview uses local storage. Cognito sign-in, invite provisioning, S3 household sync, conflict handling, and cross-device receipt storage are not implemented yet. Preview household names and member counts are fictional demo content. Do not describe real-device data as shared until authenticated S3 sync is implemented and verified.
+The current app is a UI and local persistence prototype. On-device budgets, expenses, and in-app alerts use SQLite; the web preview uses local storage. The infrastructure template and main-branch deployment workflow are being added as a separate step. The app is not connected to Cognito or S3 yet, and invite provisioning, S3 household sync, conflict handling, and cross-device receipt storage are not implemented. Preview household names and member counts are fictional demo content. Do not describe real-device data as shared until authenticated S3 sync is implemented and verified.
 
 ## Product shape
 
