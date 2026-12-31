@@ -1,9 +1,19 @@
 import { StatusBar } from 'expo-status-bar';
 import * as ImagePicker from 'expo-image-picker';
 import * as SQLite from 'expo-sqlite';
+import TextRecognition from '@react-native-ml-kit/text-recognition';
+import NetInfo from '@react-native-community/netinfo';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { confirmSignIn, getCurrentUser, signIn, signOut } from 'aws-amplify/auth';
 import { crossedSpendThresholds, thresholdsCrossedByBudgetChange } from './budgetAlerts.mjs';
+import { AuthScreen } from './AuthScreen';
+import { awsBackend } from './awsBackend';
+import { HouseholdSyncConflictError, syncHouseholdData } from './s3Sync';
+import { mergeHouseholdData } from './householdSync.mjs';
+import { parseReceiptText } from './receiptParser.mjs';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppState,
   Alert,
   Image,
   Platform,
@@ -28,6 +38,7 @@ type Expense = {
   monthKey?: string;
   receiptUri?: string | null;
 };
+type MonthlyBudget = { id: string; monthKey: string; categoryId: string; budgetCents: number };
 type BudgetAlert = {
   id: string;
   categoryId: string;
@@ -41,6 +52,7 @@ type AppData = {
   categories: Category[];
   expenses: Expense[];
   alerts: BudgetAlert[];
+  monthlyBudgets: MonthlyBudget[];
   appTitle: string;
   householdName: string;
 };
@@ -77,6 +89,7 @@ const demoData: AppData = {
     { id: 'demo-groceries-80', categoryId: 'groceries', kind: 'threshold', title: 'Groceries reached 80%', message: 'You’ve used 82% of this month’s grocery budget.', createdAt: '2026-12-30T09:15:00.000Z', readAt: null },
     { id: 'demo-dining-100', categoryId: 'dining', kind: 'overspent', title: 'Dining out is over budget', message: 'Dining out is $35.40 above its monthly budget.', createdAt: '2026-12-29T18:30:00.000Z', readAt: '2026-12-29T19:00:00.000Z' },
   ],
+  monthlyBudgets: [],
 };
 
 const demoSpent: Record<string, number> = {
@@ -113,11 +126,48 @@ const previewScreen = Platform.OS === 'web'
   ? new URLSearchParams(window.location.search).get('screen')
   : null;
 const initialScreen: Screen = previewScreen === 'budgets' || previewScreen === 'receipt' || previewScreen === 'notifications' || previewScreen === 'settings' ? previewScreen : 'home';
-const emptyData: AppData = { categories: [], expenses: [], alerts: [], appTitle: 'JV BUDGET', householdName: 'My household' };
+const emptyData: AppData = { categories: [], expenses: [], alerts: [], monthlyBudgets: [], appTitle: 'JV BUDGET', householdName: 'My household' };
 const currentMonthKey = () => {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 };
+function withCurrentMonthBudgets(data: AppData): AppData {
+  const monthKey = currentMonthKey();
+  const present = new Set(data.monthlyBudgets.filter((item) => item.monthKey === monthKey).map((item) => item.categoryId));
+  const missing = data.categories.filter((category) => !present.has(category.id));
+  if (!missing.length) return data;
+  return {
+    ...data,
+    monthlyBudgets: [...data.monthlyBudgets, ...missing.map((category) => ({
+      id: `${monthKey}:${category.id}`,
+      monthKey,
+      categoryId: category.id,
+      budgetCents: category.budgetCents,
+    }))],
+  };
+}
+function parseSyncBaseline(raw: string | null): AppData | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Partial<AppData>;
+    const hasIds = (items: unknown[]): boolean => items.every((item) => item !== null && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string');
+    if (!Array.isArray(value.categories) || !Array.isArray(value.expenses) || !Array.isArray(value.alerts)) return null;
+    if (!hasIds(value.categories) || !hasIds(value.expenses) || !hasIds(value.alerts)) return null;
+    if (value.monthlyBudgets !== undefined && (!Array.isArray(value.monthlyBudgets) || !hasIds(value.monthlyBudgets))) return null;
+    return {
+      ...emptyData,
+      ...value,
+      categories: value.categories,
+      expenses: value.expenses,
+      alerts: value.alerts,
+      monthlyBudgets: value.monthlyBudgets ?? [],
+      appTitle: value.appTitle || emptyData.appTitle,
+      householdName: value.householdName || emptyData.householdName,
+    };
+  } catch {
+    return null;
+  }
+}
 const monthDisplay = (preview: boolean, short = false) => {
   const month = preview ? new Date(2026, 11, 1) : new Date();
   return month.toLocaleDateString('en-US', short ? { month: 'short', year: 'numeric' } : { month: 'long', year: 'numeric' }).toUpperCase();
@@ -166,6 +216,12 @@ async function getDatabase() {
       created_at TEXT NOT NULL,
       read_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS monthly_budgets (
+      id TEXT PRIMARY KEY NOT NULL,
+      month_key TEXT NOT NULL,
+      category_id TEXT NOT NULL,
+      budget_cents INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS household_settings (
       id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
       app_title TEXT NOT NULL,
@@ -193,6 +249,7 @@ async function loadLocalData(): Promise<AppData> {
       categories: parsed.categories ?? [],
       expenses: parsed.expenses ?? [],
       alerts: parsed.alerts ?? [],
+      monthlyBudgets: parsed.monthlyBudgets ?? [],
       appTitle: parsed.appTitle || emptyData.appTitle,
       householdName: parsed.householdName || emptyData.householdName,
     };
@@ -210,7 +267,10 @@ async function loadLocalData(): Promise<AppData> {
   const settings = await db.getFirstAsync<{ appTitle: string; householdName: string }>(
     'SELECT app_title AS appTitle, household_name AS householdName FROM household_settings WHERE id = 1',
   );
-  return { ...emptyData, categories, expenses, alerts, ...settings };
+  const monthlyBudgets = await db.getAllAsync<MonthlyBudget>(
+    'SELECT id, month_key AS monthKey, category_id AS categoryId, budget_cents AS budgetCents FROM monthly_budgets ORDER BY month_key',
+  );
+  return { ...emptyData, categories, expenses, alerts, monthlyBudgets, ...settings };
 }
 
 async function saveLocalData(data: AppData) {
@@ -220,6 +280,7 @@ async function saveLocalData(data: AppData) {
   }
   const db = await getDatabase();
   await db.withTransactionAsync(async () => {
+    await db.execAsync('DELETE FROM categories; DELETE FROM expenses; DELETE FROM budget_alerts; DELETE FROM monthly_budgets;');
     for (const category of data.categories) {
       await db.runAsync(
         'INSERT OR REPLACE INTO categories (id, name, budget_cents, color) VALUES (?, ?, ?, ?)',
@@ -254,6 +315,15 @@ async function saveLocalData(data: AppData) {
         alert.readAt,
       );
     }
+    for (const budget of data.monthlyBudgets) {
+      await db.runAsync(
+        'INSERT OR REPLACE INTO monthly_budgets (id, month_key, category_id, budget_cents) VALUES (?, ?, ?, ?)',
+        budget.id,
+        budget.monthKey,
+        budget.categoryId,
+        budget.budgetCents,
+      );
+    }
     await db.runAsync(
       'INSERT OR REPLACE INTO household_settings (id, app_title, household_name) VALUES (1, ?, ?)',
       data.appTitle,
@@ -270,30 +340,44 @@ function categorySpent(data: AppData, categoryId: string, preview: boolean) {
     .reduce((sum, expense) => sum + expense.amountCents, 0);
 }
 
-function App() {
+function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
   const [screen, setScreen] = useState<Screen>(initialScreen);
   const [data, setData] = useState<AppData>(isPreview ? demoData : emptyData);
   const [ready, setReady] = useState(isPreview);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const dataRef = useRef(data);
+  const receiptScanSequence = useRef(0);
+  const [retrySync, setRetrySync] = useState(0);
   const [merchant, setMerchant] = useState(isPreview && initialScreen === 'receipt' ? 'Fresh Market' : '');
   const [amount, setAmount] = useState(isPreview && initialScreen === 'receipt' ? '86.40' : '');
   const [note, setNote] = useState('');
   const [selectedCategory, setSelectedCategory] = useState(isPreview && initialScreen === 'receipt' ? 'groceries' : '');
   const [receiptUri, setReceiptUri] = useState<string | null>(null);
+  const [receiptScanMessage, setReceiptScanMessage] = useState('');
+  const [scanningReceipt, setScanningReceipt] = useState(false);
   const [newCategory, setNewCategory] = useState('');
   const [newBudget, setNewBudget] = useState('');
   const [editingBudgets, setEditingBudgets] = useState<Record<string, string>>({});
   const [titleDraft, setTitleDraft] = useState(data.appTitle);
   const [householdDraft, setHouseholdDraft] = useState(data.householdName);
+  const [syncState, setSyncState] = useState(Platform.OS === 'web' && !isPreview
+    ? 'Household sync is available in the iOS and Android app.'
+    : 'Syncing household…');
+  const syncQueue = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
 
   useEffect(() => {
     if (isPreview) return;
     loadLocalData().then((value) => {
-      setData(value);
-      setTitleDraft(value.appTitle);
-      setHouseholdDraft(value.householdName);
+      const nextData = withCurrentMonthBudgets(value);
+      setData(nextData);
+      setTitleDraft(nextData.appTitle);
+      setHouseholdDraft(nextData.householdName);
       setReady(true);
     }).catch((error: unknown) => {
       console.error('Could not load local budget data', error);
@@ -303,17 +387,139 @@ function App() {
     });
   }, []);
 
-  useEffect(() => {
-    if (!ready || isPreview || loadFailed) return;
-    const snapshot = data;
+  function queueLocalSave(snapshot: AppData) {
     saveQueue.current = saveQueue.current
       .catch(() => undefined)
-      .then(() => saveLocalData(snapshot))
+      .then(async () => {
+        if (JSON.stringify(dataRef.current) !== JSON.stringify(snapshot)) return;
+        await saveLocalData(snapshot);
+      })
       .catch((error: unknown) => {
         console.error('Could not save local budget data', error);
         setStorageError('Changes could not be saved on this device.');
       });
+    return saveQueue.current;
+  }
+
+  useEffect(() => {
+    if (!ready || isPreview || loadFailed) return;
+    void queueLocalSave(data);
   }, [data, ready, loadFailed]);
+
+  useEffect(() => {
+    if (!ready || isPreview || Platform.OS === 'web' || loadFailed || !awsBackend.isConfigured) return;
+    const snapshot: AppData = {
+      ...data,
+      expenses: data.expenses.map(({ receiptUri: _devicePhoto, ...expense }) => expense),
+    };
+    const preserveDevicePhotos = (next: AppData, local = data): AppData => ({
+      ...next,
+      expenses: next.expenses.map((expense) => ({
+        ...expense,
+        receiptUri: local.expenses.find((item) => item.id === expense.id)?.receiptUri ?? null,
+      })),
+    });
+    const timer = setTimeout(() => {
+      syncQueue.current = syncQueue.current.catch(() => undefined).then(async () => {
+        const baselineKey = `jv-budget-sync-baseline:${awsBackend.householdId}`;
+        const raw = Platform.OS === 'web' ? window.localStorage.getItem(baselineKey) : await AsyncStorage.getItem(baselineKey);
+        const baseline = parseSyncBaseline(raw);
+        if (raw && !baseline) {
+          if (Platform.OS === 'web') window.localStorage.removeItem(baselineKey);
+          else await AsyncStorage.removeItem(baselineKey);
+        }
+        try {
+          const result = await syncHouseholdData(snapshot, baseline);
+          const latestData = dataRef.current;
+          const latestSnapshot: AppData = {
+            ...latestData,
+            expenses: latestData.expenses.map(({ receiptUri: _devicePhoto, ...expense }) => expense),
+          };
+          const mergedLatest = JSON.stringify(latestSnapshot) === JSON.stringify(snapshot)
+            ? { data: result.data, conflicts: [] as string[] }
+            : mergeHouseholdData(snapshot, latestSnapshot, result.data);
+          if (mergedLatest.conflicts.length) {
+            setSyncState('Your latest edits are saved locally and will sync after conflict review.');
+          } else {
+            const nextData = preserveDevicePhotos(mergedLatest.data, latestData);
+            if (JSON.stringify(nextData) !== JSON.stringify(latestData)) {
+              dataRef.current = nextData;
+              setData(nextData);
+              await queueLocalSave(nextData);
+            }
+            setSyncState('Household synced');
+          }
+          const serialized = JSON.stringify(result.baselineData);
+          if (Platform.OS === 'web') window.localStorage.setItem(baselineKey, serialized);
+          else await AsyncStorage.setItem(baselineKey, serialized);
+        } catch (error) {
+          console.error('Household sync failed', error);
+          if (error instanceof HouseholdSyncConflictError) {
+            setSyncState('Household has simultaneous edits. Review this device before syncing again.');
+            const sharedCopy = error.remoteData;
+            const baselineKey = `jv-budget-sync-baseline:${awsBackend.householdId}`;
+            Alert.alert('Household changes need review', `${error.conflicts.length} item(s) changed on more than one device. Choose which copy to keep for the conflicting edits.`, [
+              { text: 'Use shared copy', onPress: () => {
+                void (async () => {
+                  const currentLocal = dataRef.current;
+                  const currentSnapshot: AppData = {
+                    ...currentLocal,
+                    expenses: currentLocal.expenses.map(({ receiptUri: _devicePhoto, ...expense }) => expense),
+                  };
+                  const merged = mergeHouseholdData(baseline, currentSnapshot, sharedCopy);
+                  const nextData = preserveDevicePhotos(merged.data, currentLocal);
+                  const serialized = JSON.stringify(sharedCopy);
+                  if (Platform.OS === 'web') window.localStorage.setItem(baselineKey, serialized);
+                  else await AsyncStorage.setItem(baselineKey, serialized);
+                  dataRef.current = nextData;
+                  setData(nextData);
+                  await queueLocalSave(nextData);
+                })().catch(() => setSyncState('Could not apply the shared copy. Your local data is still saved.'));
+              } },
+              { text: 'Keep this device copy', onPress: () => {
+                void (async () => {
+                  const currentLocal = dataRef.current;
+                  const currentSnapshot: AppData = {
+                    ...currentLocal,
+                    expenses: currentLocal.expenses.map(({ receiptUri: _devicePhoto, ...expense }) => expense),
+                  };
+                  const serialized = JSON.stringify(sharedCopy);
+                  if (Platform.OS === 'web') window.localStorage.setItem(baselineKey, serialized);
+                  else await AsyncStorage.setItem(baselineKey, serialized);
+                  const result = await syncHouseholdData(currentSnapshot, sharedCopy);
+                  const nextData = preserveDevicePhotos(result.data, currentLocal);
+                  dataRef.current = nextData;
+                  setData(nextData);
+                  await queueLocalSave(nextData);
+                  const nextBaseline = JSON.stringify(result.baselineData);
+                  if (Platform.OS === 'web') window.localStorage.setItem(baselineKey, nextBaseline);
+                  else await AsyncStorage.setItem(baselineKey, nextBaseline);
+                  setSyncState('Household synced');
+                })().catch(() => setSyncState('Could not resolve the conflict. Your local copy is still saved.'));
+              } },
+            ]);
+          } else {
+            setSyncState(error instanceof Error ? error.message : 'Household sync failed. Your changes remain saved on this device.');
+          }
+        }
+      });
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [data, ready, loadFailed, retrySync]);
+
+  useEffect(() => {
+    if (isPreview) return;
+    const unsubscribeNetwork = NetInfo.addEventListener((state) => {
+      if (state.isConnected) setRetrySync((value) => value + 1);
+    });
+    const appState = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        setData((current) => withCurrentMonthBudgets(current));
+        setRetrySync((value) => value + 1);
+      }
+    });
+    return () => { unsubscribeNetwork(); appState.remove(); };
+  }, []);
 
   const spentByCategory = useMemo(
     () => Object.fromEntries(data.categories.map((category) => [category.id, categorySpent(data, category.id, isPreview)])),
@@ -322,6 +528,20 @@ function App() {
   const totalBudget = data.categories.reduce((sum, category) => sum + category.budgetCents, 0);
   const totalSpent = data.categories.reduce((sum, category) => sum + (spentByCategory[category.id] ?? 0), 0);
   const totalLeft = totalBudget - totalSpent;
+  const chartHistory = useMemo(() => {
+    const monthKeys = Array.from({ length: 6 }, (_, index) => {
+      const date = new Date();
+      date.setDate(1);
+      date.setMonth(date.getMonth() - (5 - index));
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    });
+    return monthKeys.map((monthKey) => {
+      const budget = data.monthlyBudgets.filter((item) => item.monthKey === monthKey).reduce((sum, item) => sum + item.budgetCents, 0);
+      const spent = data.expenses.filter((item) => (item.monthKey || item.date.slice(0, 7)) === monthKey).reduce((sum, item) => sum + item.amountCents, 0);
+      const date = new Date(`${monthKey}-01T12:00:00`);
+      return { monthKey, month: date.toLocaleDateString('en-US', { month: 'short' }), spent, budget };
+    }).filter((item) => item.budget > 0);
+  }, [data.monthlyBudgets, data.expenses]);
   const unreadAlerts = data.alerts.filter((alert) => !alert.readAt).length;
   const thresholdCategories = data.categories.filter((category) => {
     const budget = category.budgetCents;
@@ -335,11 +555,13 @@ function App() {
       quality: 0.85,
     });
     if (result.canceled) return;
-    setReceiptUri(result.assets[0]?.uri ?? null);
+    const uri = result.assets[0]?.uri ?? null;
+    setReceiptUri(uri);
     setMerchant(isPreview ? 'Fresh Market' : '');
     setAmount(isPreview ? '86.40' : '');
     setNote('');
     setSelectedCategory(data.categories[0]?.id ?? '');
+    if (uri && !isPreview) void scanReceipt(uri);
   }
 
   async function takeReceiptPhoto() {
@@ -349,11 +571,36 @@ function App() {
     }
     const result = await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.85 });
     if (result.canceled) return;
-    setReceiptUri(result.assets[0]?.uri ?? null);
+    const uri = result.assets[0]?.uri ?? null;
+    setReceiptUri(uri);
     setMerchant('');
     setAmount('');
     setNote('');
     setSelectedCategory(data.categories[0]?.id ?? '');
+    if (uri && !isPreview) void scanReceipt(uri);
+  }
+
+  async function scanReceipt(uri: string) {
+    if (Platform.OS === 'web') return;
+    const scanSequence = ++receiptScanSequence.current;
+    setScanningReceipt(true);
+    setReceiptScanMessage('Reading receipt on this device…');
+    try {
+      const result = await TextRecognition.recognize(uri);
+      if (scanSequence !== receiptScanSequence.current) return;
+      const parsed = parseReceiptText(result.text ?? '');
+      if (parsed.merchant) setMerchant(parsed.merchant);
+      if (parsed.amountCents !== null) setAmount((parsed.amountCents / 100).toFixed(2));
+      setReceiptScanMessage(parsed.merchant || parsed.amountCents !== null
+        ? 'Receipt text was read on this device. Check every field before saving.'
+        : 'No merchant or total found. Enter the details manually.');
+    } catch {
+      if (scanSequence === receiptScanSequence.current) {
+        setReceiptScanMessage('Could not read this photo. Enter the details manually.');
+      }
+    } finally {
+      if (scanSequence === receiptScanSequence.current) setScanningReceipt(false);
+    }
   }
 
   async function saveExpense() {
@@ -401,12 +648,15 @@ function App() {
     const budget = Math.round(Number(newBudget.replace(',', '.')) * 100);
     if (!newCategory.trim() || !Number.isFinite(budget) || budget <= 0) return;
     const colors = [palette.green, palette.coral, palette.blue, palette.gold];
+    const id = uid();
+    const monthKey = currentMonthKey();
     setData((current) => ({
       ...current,
       categories: [
         ...current.categories,
-        { id: uid(), name: newCategory.trim(), budgetCents: budget, color: colors[current.categories.length % colors.length] },
+        { id, name: newCategory.trim(), budgetCents: budget, color: colors[current.categories.length % colors.length] },
       ],
+      monthlyBudgets: [...current.monthlyBudgets, { id: `${monthKey}:${id}`, monthKey, categoryId: id, budgetCents: budget }],
     }));
     setNewCategory('');
     setNewBudget('');
@@ -428,6 +678,10 @@ function App() {
       return {
         ...current,
         categories: current.categories.map((item) => item.id === category.id ? { ...item, budgetCents: cents } : item),
+        monthlyBudgets: [
+          ...current.monthlyBudgets.filter((item) => item.id !== `${currentMonthKey()}:${category.id}`),
+          { id: `${currentMonthKey()}:${category.id}`, monthKey: currentMonthKey(), categoryId: category.id, budgetCents: cents },
+        ],
         alerts: [...newAlerts, ...current.alerts],
       };
     });
@@ -543,28 +797,29 @@ function App() {
                 </View>
               )}
 
-              {isPreview && <>
+              {(isPreview || chartHistory.length > 0) && <>
                 <View style={styles.sectionHeading}>
                   <Text style={styles.sectionTitle}>Spend over time</Text>
-                  <Text style={styles.sectionNote}>sample data</Text>
+                  <Text style={styles.sectionNote}>{isPreview ? 'sample data' : 'monthly totals'}</Text>
                 </View>
                 <View style={styles.chartCard}>
                   <View style={styles.chartLegend}><Legend color={palette.green} label="Spent" /><Legend color="#DCE7DE" label="Budget" /></View>
                   <View style={styles.chartBars}>
-                    {history.map((item, index) => (
+                    {(isPreview ? history : chartHistory).map((item, index, list) => (
                       <View key={item.month} style={styles.chartColumn}>
                         <View style={styles.barPair}>
-                          <View style={[styles.barBudget, { height: `${item.budget / 42}%` }]} />
-                          <View style={[styles.barSpent, { height: `${item.spent / 42}%` }]} />
+                          <View style={[styles.barBudget, { height: Math.max(8, item.budget / Math.max(...(isPreview ? history : chartHistory).map((entry) => Math.max(entry.budget, entry.spent)), 1) * 88) }]} />
+                          <View style={[styles.barSpent, { height: Math.max(8, item.spent / Math.max(...(isPreview ? history : chartHistory).map((entry) => Math.max(entry.budget, entry.spent)), 1) * 88) }]} />
                         </View>
-                        <Text style={[styles.chartMonth, index === history.length - 1 && styles.chartMonthCurrent]}>{item.month}</Text>
-                        <Text style={styles.chartAmount}>{money(item.spent * 100)}</Text>
+                        <Text style={[styles.chartMonth, index === list.length - 1 && styles.chartMonthCurrent]}>{item.month}</Text>
+                        <Text style={styles.chartAmount}>{money(isPreview ? item.spent * 100 : item.spent)}</Text>
                       </View>
                     ))}
                   </View>
-                  <Text style={styles.chartCaption}>Fictional sample history for this preview.</Text>
+                  <Text style={styles.chartCaption}>{isPreview ? 'Fictional sample history for this preview.' : 'Budget records begin when this feature is installed; older budgets cannot be reconstructed.'}</Text>
                 </View>
               </>}
+              {!isPreview && data.categories.length > 0 && chartHistory.length === 0 && <View style={styles.chartCard}><Text style={styles.emptyTitle}>Your monthly history starts here</Text><Text style={styles.chartCaption}>As you set budgets and record expenses, this chart will compare each month. Past budgets can’t be reconstructed from current totals.</Text></View>}
 
               <View style={styles.sectionHeading}>
                 <Text style={styles.sectionTitle}>Recent expenses</Text>
@@ -588,7 +843,7 @@ function App() {
             <>
               <View style={styles.introBlock}>
                 <Text style={styles.introTitle}>Plan the month together.</Text>
-                <Text style={styles.introText}>Set category targets and track this month’s expenses on this device.</Text>
+      <Text style={styles.introText}>Set category targets and track this month’s shared household expenses.</Text>
               </View>
               <View style={styles.monthSummary}>
                 <View><Text style={styles.monthSummaryLabel}>TOTAL MONTHLY PLAN</Text><Text style={styles.monthSummaryAmount}>{money(totalBudget)}</Text></View>
@@ -669,14 +924,15 @@ function App() {
             <>
               <View style={styles.introBlock}>
                 <Text style={styles.introTitle}>Make it yours.</Text>
-                <Text style={styles.introText}>Choose the app title and household name shown across the app. Household settings are stored with the budget.</Text>
+              <Text style={styles.introText}>Choose the app title and household name shown across the app. Settings sync with the shared household.</Text>
               </View>
               <View style={styles.formCard}>
                 <Field label="APP TITLE" value={titleDraft} placeholder="JV Budget" onChangeText={setTitleDraft} />
                 <Field label="HOUSEHOLD NAME" value={householdDraft} placeholder="My household" onChangeText={setHouseholdDraft} />
               </View>
               <PrimaryButton label="Save settings" onPress={saveSettings} />
-              <Text style={styles.privacyFootnote}>{isPreview ? 'Preview changes reset when the page reloads.' : 'Settings are saved on this device until household sync is connected.'}</Text>
+              <Text style={styles.privacyFootnote}>{isPreview ? 'Preview changes reset when the page reloads.' : syncState}</Text>
+              {!isPreview && <Pressable accessibilityRole="button" onPress={() => { void onSignOut(); }} style={styles.signOutButton}><Text style={styles.linkText}>Sign out</Text></Pressable>}
             </>
           )}
 
@@ -689,7 +945,8 @@ function App() {
               <View style={styles.scanCard}>
                 {receiptUri ? <Image source={{ uri: receiptUri }} style={styles.receiptImage} resizeMode="cover" /> : isPreview ? <View style={styles.sampleReceipt}><Text style={styles.sampleReceiptTitle}>FRESH MARKET</Text><View style={styles.sampleReceiptRule} /><Text style={styles.sampleReceiptText}>Produce and pantry</Text><Text style={styles.sampleReceiptText}>3 items             $86.40</Text><View style={styles.sampleReceiptRule} /><Text style={styles.sampleReceiptTotal}>TOTAL     $86.40</Text></View> : <View style={styles.cameraCircle}><Text style={styles.cameraGlyph}>⌗</Text></View>}
                 <Text style={styles.scanTitle}>{receiptUri ? 'Receipt photo selected' : 'Scan or choose receipt photo'}</Text>
-                <Text style={styles.scanSub}>Receipt photo stays on this device for now</Text>
+                <Text style={styles.scanSub}>{isPreview ? 'OCR is processed locally; check details before saving.' : Platform.OS === 'web' ? 'Receipt photo stays on this device. OCR is available in the iOS and Android app.' : 'Receipt photo and OCR stay on this device.'}</Text>
+                {(scanningReceipt || receiptScanMessage) && <Text accessibilityLiveRegion="polite" style={styles.chartCaption}>{scanningReceipt ? 'Reading receipt on this device…' : receiptScanMessage}</Text>}
                 <View style={styles.photoActions}>
                   <Pressable accessibilityRole="button" onPress={takeReceiptPhoto} style={styles.chooseButton}><Text style={styles.chooseButtonText}>TAKE PHOTO</Text></Pressable>
                   <Pressable accessibilityRole="button" onPress={chooseReceipt} style={[styles.chooseButton, styles.chooseButtonFilled]}><Text style={[styles.chooseButtonText, styles.chooseButtonFilledText]}>CHOOSE PHOTO</Text></Pressable>
@@ -916,6 +1173,78 @@ const styles = StyleSheet.create({
   categoryChoiceText: { color: '#7C8981', fontSize: 8 },
   categoryChoiceTextActive: { color: palette.green, fontWeight: '700' },
   privacyFootnote: { color: '#97A198', fontSize: 9, textAlign: 'center', marginTop: 13, marginBottom: 8 },
+  signOutButton: { alignSelf: 'center', paddingVertical: 8, paddingHorizontal: 14 },
 });
+
+function App() {
+  const [authenticated, setAuthenticated] = useState(isPreview);
+  const [authReady, setAuthReady] = useState(isPreview || !awsBackend.isConfigured);
+  const [newPasswordRequired, setNewPasswordRequired] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isPreview) return;
+    if (!awsBackend.isConfigured) return;
+    getCurrentUser().then(() => setAuthenticated(true)).catch(() => setAuthenticated(false)).finally(() => setAuthReady(true));
+  }, []);
+
+  if (isPreview && previewScreen === 'signin') {
+    return <AuthScreen onSignIn={async () => undefined} onConfirmPassword={async () => undefined} needsNewPassword={false} busy={false} error={null} preview />;
+  }
+
+  async function handleSignIn(email: string, password: string) {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const result = await signIn({ username: email, password });
+      if (result.nextStep.signInStep === 'CONFIRM_SIGN_IN_WITH_NEW_PASSWORD_REQUIRED') {
+        setNewPasswordRequired(true);
+      } else if (result.isSignedIn) {
+        setAuthenticated(true);
+      } else {
+        setAuthError(`Additional sign-in step required: ${result.nextStep.signInStep}. Contact the household administrator.`);
+      }
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Sign-in failed. Check your invitation details and try again.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleConfirmPassword(password: string) {
+    if (password.length < 12) {
+      setAuthError('Choose a password with at least 12 characters.');
+      return;
+    }
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const result = await confirmSignIn({ challengeResponse: password });
+      if (result.isSignedIn) {
+        setNewPasswordRequired(false);
+        setAuthenticated(true);
+      } else {
+        setAuthError('Cognito requires another sign-in step. Contact the household administrator.');
+      }
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Could not set the permanent password.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleSignOut() {
+    try { await signOut(); } finally { setAuthenticated(false); }
+  }
+
+  if (!authReady && !isPreview) {
+    return <SafeAreaView style={styles.loading}><Text style={styles.loadingText}>Checking your household invitation…</Text></SafeAreaView>;
+  }
+  if (!authenticated && !isPreview) {
+    return <AuthScreen onSignIn={handleSignIn} onConfirmPassword={handleConfirmPassword} needsNewPassword={newPasswordRequired} busy={authBusy} error={authError} />;
+  }
+  return <BudgetApp onSignOut={handleSignOut} />;
+}
 
 export default App;

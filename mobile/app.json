@@ -7,9 +7,11 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
+      "bundleIdentifier": "com.pinktashi.jvbudget",
       "supportsTablet": true
     },
     "android": {
+      "package": "com.pinktashi.jvbudget",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -22,7 +24,15 @@
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
-      "expo-sqlite"
+      "expo-sqlite",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Choose a receipt photo so JV Budget can read its merchant and total on this device.",
+          "cameraPermission": "Take a receipt photo so JV Budget can read its merchant and total on this device.",
+          "microphonePermission": false
+        }
+      ]
     ]
   }
 }
