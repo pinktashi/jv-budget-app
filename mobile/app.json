@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "JV Budget",
-    "slug": "jv-budget-app",
+    "slug": "jaya-joshi",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -33,6 +33,12 @@
           "microphonePermission": false
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "b2ea7acd-3733-4ab7-a8d9-d9ee2de727d3"
+      }
+    },
+    "owner": "pinktashis-team"
   }
 }
