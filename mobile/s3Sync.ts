@@ -5,7 +5,7 @@ import { emptyHouseholdData, hasHouseholdData, mergeHouseholdData } from './hous
 import type { HouseholdSyncData } from './householdSync.mjs';
 
 type StoredHousehold = {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   householdId: string;
   updatedAt: string;
   data: HouseholdSyncData;
@@ -65,7 +65,7 @@ async function readRemote(client: S3Client, key: string) {
     const output = await client.send(new GetObjectCommand({ Bucket: awsBackend.householdBucket, Key: key }));
     if (!output.ETag) throw new Error('The S3 household record has no ETag for safe updates.');
     const parsed = JSON.parse(await bodyToText(output.Body)) as StoredHousehold;
-    if (parsed.schemaVersion !== 1 || parsed.householdId !== awsBackend.householdId || !parsed.data) {
+    if ((parsed.schemaVersion !== 1 && parsed.schemaVersion !== 2) || parsed.householdId !== awsBackend.householdId || !parsed.data) {
       throw new Error('The S3 household record has an unsupported format.');
     }
     return { stored: parsed, etag: output.ETag };
@@ -77,7 +77,7 @@ async function readRemote(client: S3Client, key: string) {
 
 async function writeRemote(client: S3Client, key: string, data: HouseholdSyncData, etag: string | null) {
   const record: StoredHousehold = {
-    schemaVersion: 1,
+    schemaVersion: data.resetId ? 2 : 1,
     householdId: awsBackend.householdId,
     updatedAt: new Date().toISOString(),
     data,

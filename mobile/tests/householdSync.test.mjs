@@ -51,3 +51,35 @@ test('merges monthly budget snapshots as household records', () => {
   assert.deepEqual(result.conflicts, []);
   assert.deepEqual(result.data.monthlyBudgets.map((item) => item.id).sort(), ['2026-12:food', '2026-12:home']);
 });
+
+test('a household reset replaces older records and is not treated as empty', () => {
+  const base = { ...emptyHouseholdData(), categories: [category('food')] };
+  const reset = { ...emptyHouseholdData(), resetId: 'reset-1' };
+  const result = mergeHouseholdData(base, base, reset);
+  assert.deepEqual(result.conflicts, []);
+  assert.deepEqual(result.data.categories, []);
+  assert.equal(result.data.resetId, 'reset-1');
+});
+
+test('offline edits from before a reset cannot silently restore old records', () => {
+  const base = { ...emptyHouseholdData(), categories: [category('food')] };
+  const local = { ...base, categories: [...base.categories, category('home')] };
+  const remote = { ...emptyHouseholdData(), resetId: 'reset-1' };
+  const result = mergeHouseholdData(base, local, remote);
+  assert.deepEqual(result.conflicts, ['household:reset']);
+  assert.deepEqual(result.data.categories, []);
+});
+
+test('a reset detects changes made remotely since the last sync', () => {
+  const base = { ...emptyHouseholdData(), categories: [category('food')] };
+  const local = { ...emptyHouseholdData(), resetId: 'reset-1' };
+  const remote = { ...base, categories: [...base.categories, category('home')] };
+  assert.deepEqual(mergeHouseholdData(base, local, remote).conflicts, ['household:reset']);
+});
+
+test('deleting a category conflicts with a new remote expense in that category', () => {
+  const base = { ...emptyHouseholdData(), categories: [category('food')] };
+  const local = { ...base, categories: [] };
+  const remote = { ...base, expenses: [expense('new', 1200)] };
+  assert.ok(mergeHouseholdData(base, local, remote).conflicts.includes('household:category'));
+});

@@ -13,12 +13,18 @@ import { awsBackend } from './awsBackend';
 import { HouseholdSyncConflictError, syncHouseholdData } from './s3Sync';
 import { mergeHouseholdData } from './householdSync.mjs';
 import { parseReceiptText } from './receiptParser.mjs';
+import { allocateDifference, extractReceiptItems, itemKey, suggestItem } from './receiptItems.mjs';
+import { ReceiptReview, type ReviewItem } from './ReceiptReview';
+import { BudgetDashboard } from './BudgetDashboard';
+import { AppTour } from './AppTour';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps } from 'react';
 import {
   AppState,
   Alert,
   Image,
+  Modal,
+  Switch,
   Platform,
   Pressable,
   ScrollView,
@@ -28,7 +34,7 @@ import {
   View,
 } from 'react-native';
 
-type Screen = 'home' | 'budgets' | 'receipt' | 'notifications' | 'settings';
+type Screen = 'dashboard' | 'home' | 'budgets' | 'receipt' | 'notifications' | 'settings';
 type Category = { id: string; name: string; budgetCents: number; color: string };
 type Expense = {
   id: string;
@@ -57,6 +63,7 @@ type AppData = {
   monthlyBudgets: MonthlyBudget[];
   appTitle: string;
   householdName: string;
+  resetId?: string;
 };
 
 const palette = {
@@ -138,7 +145,7 @@ const isPreview = Platform.OS === 'web' && new URLSearchParams(window.location.s
 const previewScreen = Platform.OS === 'web'
   ? new URLSearchParams(window.location.search).get('screen')
   : null;
-const initialScreen: Screen = previewScreen === 'budgets' || previewScreen === 'receipt' || previewScreen === 'notifications' || previewScreen === 'settings' ? previewScreen : 'home';
+const initialScreen: Screen = previewScreen === 'dashboard' || previewScreen === 'budgets' || previewScreen === 'receipt' || previewScreen === 'notifications' || previewScreen === 'settings' ? previewScreen : 'home';
 const emptyData: AppData = { categories: [], expenses: [], alerts: [], monthlyBudgets: [], appTitle: 'JV BUDGET', householdName: 'My household' };
 const currentMonthKey = () => {
   const now = new Date();
@@ -238,9 +245,12 @@ async function getDatabase() {
     CREATE TABLE IF NOT EXISTS household_settings (
       id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
       app_title TEXT NOT NULL,
-      household_name TEXT NOT NULL
+      household_name TEXT NOT NULL,
+      reset_id TEXT NOT NULL DEFAULT ''
     );
   `);
+  const settingsColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(household_settings)');
+  if (!settingsColumns.some((column) => column.name === 'reset_id')) await db.execAsync("ALTER TABLE household_settings ADD COLUMN reset_id TEXT NOT NULL DEFAULT ''");
   const expenseColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(expenses)');
   if (!expenseColumns.some((column) => column.name === 'month_key')) {
     await db.execAsync("ALTER TABLE expenses ADD COLUMN month_key TEXT NOT NULL DEFAULT ''");
@@ -277,8 +287,8 @@ async function loadLocalData(): Promise<AppData> {
   const alerts = await db.getAllAsync<BudgetAlert>(
     'SELECT id, category_id AS categoryId, kind, title, message, created_at AS createdAt, read_at AS readAt FROM budget_alerts ORDER BY created_at DESC',
   );
-  const settings = await db.getFirstAsync<{ appTitle: string; householdName: string }>(
-    'SELECT app_title AS appTitle, household_name AS householdName FROM household_settings WHERE id = 1',
+  const settings = await db.getFirstAsync<{ appTitle: string; householdName: string; resetId: string }>(
+    'SELECT app_title AS appTitle, household_name AS householdName, reset_id AS resetId FROM household_settings WHERE id = 1',
   );
   const monthlyBudgets = await db.getAllAsync<MonthlyBudget>(
     'SELECT id, month_key AS monthKey, category_id AS categoryId, budget_cents AS budgetCents FROM monthly_budgets ORDER BY month_key',
@@ -338,9 +348,10 @@ async function saveLocalData(data: AppData) {
       );
     }
     await db.runAsync(
-      'INSERT OR REPLACE INTO household_settings (id, app_title, household_name) VALUES (1, ?, ?)',
+      'INSERT OR REPLACE INTO household_settings (id, app_title, household_name, reset_id) VALUES (1, ?, ?, ?)',
       data.appTitle,
       data.householdName,
+      data.resetId ?? '',
     );
   });
 }
@@ -363,6 +374,13 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
   const dataRef = useRef(data);
   const receiptScanSequence = useRef(0);
   const [retrySync, setRetrySync] = useState(0);
+  const [lastSynced, setLastSynced] = useState<Date | null>(null);
+  const [categoryNames, setCategoryNames] = useState<Record<string, string>>({});
+  const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
+  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
+  const [tourEnabled, setTourEnabled] = useState(true);
+  const [tourVisible, setTourVisible] = useState(false);
+  const [expenseDraft, setExpenseDraft] = useState({ merchant: '', amount: '', note: '', categoryId: '' });
   const [merchant, setMerchant] = useState(isPreview && initialScreen === 'receipt' ? 'Fresh Market' : '');
   const [amount, setAmount] = useState(isPreview && initialScreen === 'receipt' ? '86.40' : '');
   const [note, setNote] = useState('');
@@ -370,6 +388,8 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
   const [receiptUri, setReceiptUri] = useState<string | null>(null);
   const [receiptScanMessage, setReceiptScanMessage] = useState('');
   const [scanningReceipt, setScanningReceipt] = useState(false);
+  const [reviewItems, setReviewItems] = useState<ReviewItem[] | null>(null);
+  const learnedItems = useRef<Record<string, string>>({});
   const [newCategory, setNewCategory] = useState('');
   const [newBudget, setNewBudget] = useState('');
   const [editingBudgets, setEditingBudgets] = useState<Record<string, string>>({});
@@ -379,6 +399,25 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
     ? 'Household sync is available in the iOS and Android app.'
     : 'Syncing household…');
   const syncQueue = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    if (isPreview) return;
+    void AsyncStorage.multiGet(['jv-tour-enabled']).then((pairs) => {
+      const values = Object.fromEntries(pairs);
+      const enabled = values['jv-tour-enabled'] !== 'false';
+      setTourEnabled(enabled);
+      if (enabled) setTourVisible(true);
+    }).catch(() => undefined);
+  }, []);
+
+  function closeTour() {
+    setTourVisible(false);
+  }
+
+  function changeTourEnabled(enabled: boolean) {
+    setTourEnabled(enabled);
+    if (!isPreview) void AsyncStorage.setItem('jv-tour-enabled', String(enabled));
+  }
 
   useEffect(() => {
     dataRef.current = data;
@@ -434,6 +473,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
     });
     const timer = setTimeout(() => {
       syncQueue.current = syncQueue.current.catch(() => undefined).then(async () => {
+        setSyncState('Syncing household…');
         const baselineKey = `jv-budget-sync-baseline:${awsBackend.householdId}`;
         const raw = Platform.OS === 'web' ? window.localStorage.getItem(baselineKey) : await AsyncStorage.getItem(baselineKey);
         const baseline = parseSyncBaseline(raw);
@@ -461,6 +501,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
               await queueLocalSave(nextData);
             }
             setSyncState('Household synced');
+            setLastSynced(new Date());
           }
           const serialized = JSON.stringify(result.baselineData);
           if (Platform.OS === 'web') window.localStorage.setItem(baselineKey, serialized);
@@ -471,6 +512,9 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
             setSyncState('Household has simultaneous edits. Review this device before syncing again.');
             const sharedCopy = error.remoteData;
             const baselineKey = `jv-budget-sync-baseline:${awsBackend.householdId}`;
+            if (error.conflicts.some((conflict) => conflict.startsWith('household:'))) {
+              setSyncState('A household reset or category deletion needs review. Your local copy is preserved.');
+            }
             Alert.alert('Household changes need review', `${error.conflicts.length} item(s) changed on more than one device. Choose which copy to keep for the conflicting edits.`, [
               { text: 'Use shared copy', onPress: () => {
                 void (async () => {
@@ -480,7 +524,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                     expenses: currentLocal.expenses.map(({ receiptUri: _devicePhoto, ...expense }) => expense),
                   };
                   const merged = mergeHouseholdData(baseline, currentSnapshot, sharedCopy);
-                  const nextData = preserveDevicePhotos(merged.data, currentLocal);
+                  const nextData = preserveDevicePhotos(error.conflicts.some((conflict) => conflict.startsWith('household:')) ? sharedCopy : merged.data, currentLocal);
                   const serialized = JSON.stringify(sharedCopy);
                   if (Platform.OS === 'web') window.localStorage.setItem(baselineKey, serialized);
                   else await AsyncStorage.setItem(baselineKey, serialized);
@@ -489,7 +533,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                   await queueLocalSave(nextData);
                 })().catch(() => setSyncState('Could not apply the shared copy. Your local data is still saved.'));
               } },
-              { text: 'Keep this device copy', onPress: () => {
+              ...(error.conflicts.some((conflict) => conflict.startsWith('household:')) ? [] : [{ text: 'Keep this device copy', onPress: () => {
                 void (async () => {
                   const currentLocal = dataRef.current;
                   const currentSnapshot: AppData = {
@@ -508,8 +552,9 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                   if (Platform.OS === 'web') window.localStorage.setItem(baselineKey, nextBaseline);
                   else await AsyncStorage.setItem(baselineKey, nextBaseline);
                   setSyncState('Household synced');
+            setLastSynced(new Date());
                 })().catch(() => setSyncState('Could not resolve the conflict. Your local copy is still saved.'));
-              } },
+              } }]),
             ]);
           } else {
             setSyncState(error instanceof Error ? error.message : 'Household sync failed. Your changes remain saved on this device.');
@@ -525,13 +570,16 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
     const unsubscribeNetwork = NetInfo.addEventListener((state) => {
       if (state.isConnected) setRetrySync((value) => value + 1);
     });
+    const poll = setInterval(() => {
+      if (AppState.currentState === 'active') setRetrySync((value) => value + 1);
+    }, 120000);
     const appState = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
         setData((current) => withCurrentMonthBudgets(current));
         setRetrySync((value) => value + 1);
       }
     });
-    return () => { unsubscribeNetwork(); appState.remove(); };
+    return () => { clearInterval(poll); unsubscribeNetwork(); appState.remove(); };
   }, []);
 
   const spentByCategory = useMemo(
@@ -570,6 +618,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
     if (result.canceled) return;
     const uri = result.assets[0]?.uri ?? null;
     setReceiptUri(uri);
+    setReviewItems(null);
     setMerchant(isPreview ? 'Fresh Market' : '');
     setAmount(isPreview ? '86.40' : '');
     setNote('');
@@ -586,6 +635,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
     if (result.canceled) return;
     const uri = result.assets[0]?.uri ?? null;
     setReceiptUri(uri);
+    setReviewItems(null);
     setMerchant('');
     setAmount('');
     setNote('');
@@ -602,6 +652,16 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
       const result = await TextRecognition.recognize(uri);
       if (scanSequence !== receiptScanSequence.current) return;
       const parsed = parseReceiptText(result.text ?? '');
+      const extracted = extractReceiptItems(result.text ?? '');
+      let learned: Record<string, string> = {};
+      try { learned = JSON.parse((await AsyncStorage.getItem('jv-budget-item-categories-v1')) || '{}') as Record<string, string>; } catch { /* Suggestions work without saved preferences. */ }
+      if (scanSequence !== receiptScanSequence.current) return;
+      learnedItems.current = learned;
+      const store = parsed.merchant || '';
+      setReviewItems(extracted.map((item) => {
+        const suggestion = suggestItem(store, item, data.categories, learned);
+        return { ...item, id: uid(), price: (item.amountCents / 100).toFixed(2), categoryId: suggestion.categoryId, needsReview: suggestion.uncertain };
+      }));
       if (parsed.merchant) setMerchant(parsed.merchant);
       if (parsed.amountCents !== null) setAmount((parsed.amountCents / 100).toFixed(2));
       setReceiptScanMessage(parsed.merchant || parsed.amountCents !== null
@@ -618,7 +678,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
 
   async function saveExpense() {
     const amountCents = Math.round(Number(amount.replace(',', '.')) * 100);
-    if (!merchant.trim() || !Number.isFinite(amountCents) || amountCents <= 0 || !selectedCategory) {
+    if (!merchant.trim() || !Number.isSafeInteger(amountCents) || amountCents <= 0 || !data.categories.some((category) => category.id === selectedCategory)) {
       Alert.alert('Check the expense', 'Add a merchant, amount, and category before saving.');
       return;
     }
@@ -657,6 +717,60 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
     setScreen('home');
   }
 
+  function saveReviewedReceipt() {
+    const total = Math.round(Number(amount.replace(',', '.')) * 100);
+    const rows = (reviewItems ?? []).map((item) => ({ ...item, cents: Math.round(Number(item.price.replace(',', '.')) * 100) }));
+    if (!merchant.trim() || !Number.isSafeInteger(total) || total <= 0 || !rows.length
+      || rows.some((item) => !item.name.trim() || !Number.isSafeInteger(item.cents) || item.cents <= 0
+        || item.needsReview || !data.categories.some((category) => category.id === item.categoryId))) {
+      Alert.alert('Check receipt items', 'Enter a merchant, total, item prices and confirm each category.');
+      return;
+    }
+    if (rows.reduce((sum, item) => sum + item.cents, 0) !== total) {
+      Alert.alert('Totals do not match', 'Correct the items or distribute the difference before saving.');
+      return;
+    }
+    const createdAt = new Date().toISOString();
+    const additions: Expense[] = [];
+    const newAlerts: BudgetAlert[] = [];
+    for (const category of data.categories) {
+      const matching = rows.filter((item) => item.categoryId === category.id);
+      if (!matching.length) continue;
+      const cents = matching.reduce((sum, item) => sum + item.cents, 0);
+      const before = categorySpent(data, category.id, false);
+      additions.push({
+        id: uid(), merchant: merchant.trim(), categoryId: category.id, amountCents: cents,
+        note: matching.map((item) => item.name + (item.productNumber ? ' [' + item.productNumber + ']' : '') + ' $' + (item.cents / 100).toFixed(2)).join('; '),
+        date: createdAt, monthKey: currentMonthKey(), receiptUri,
+      });
+      if (category.budgetCents > 0) {
+        newAlerts.push(...crossedSpendThresholds(before, before + cents, category.budgetCents)
+          .map((threshold) => createBudgetAlert(category, category.budgetCents, before + cents, threshold, createdAt))
+          .filter((alert) => !data.alerts.some((existing) => existing.id === alert.id)));
+      }
+    }
+    const learned = { ...learnedItems.current };
+    for (const item of rows) learned[itemKey(merchant, item.name, item.productNumber)] = item.categoryId;
+    learnedItems.current = learned;
+    if (!isPreview) void AsyncStorage.setItem('jv-budget-item-categories-v1', JSON.stringify(learned)).catch(() => undefined);
+    setData({ ...data, expenses: [...additions, ...data.expenses], alerts: [...newAlerts, ...data.alerts] });
+    setReviewItems(null); setReceiptUri(null); setMerchant(''); setAmount(''); setNote(''); setScreen('home');
+  }
+
+  function distributeReceiptDifference() {
+    const total = Math.round(Number(amount.replace(',', '.')) * 100);
+    const rows = reviewItems ?? [];
+    const allocated = allocateDifference(rows.map((item) => Math.round(Number(item.price.replace(',', '.')) * 100)), total);
+    if (!allocated || allocated.some((value) => value <= 0)) {
+      Alert.alert('Cannot distribute', 'Enter positive item prices and a valid receipt total.');
+      return;
+    }
+    Alert.alert('Distribute difference?', 'The difference will be spread proportionally across all items. Check the adjusted prices before saving.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Distribute', onPress: () => setReviewItems(rows.map((item, index) => ({ ...item, price: (allocated[index] / 100).toFixed(2) }))) },
+    ]);
+  }
+
   function addCategory() {
     const budget = Math.round(Number(newBudget.replace(',', '.')) * 100);
     if (!newCategory.trim() || !Number.isFinite(budget) || budget <= 0) return;
@@ -675,9 +789,78 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
     setNewBudget('');
   }
 
+  function deleteCategory(category: Category) {
+    const count = data.expenses.filter((expense) => expense.categoryId === category.id).length;
+    Alert.alert('Delete ' + category.name + '?', 'This removes the category, its ' + count + ' expenses, monthly budgets and alerts from the shared household across all months.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete category', style: 'destructive', onPress: () => {
+        setData((current) => ({ ...current,
+          categories: current.categories.filter((item) => item.id !== category.id),
+          expenses: current.expenses.filter((item) => item.categoryId !== category.id),
+          monthlyBudgets: current.monthlyBudgets.filter((item) => item.categoryId !== category.id),
+          alerts: current.alerts.filter((item) => item.categoryId !== category.id),
+        }));
+        setExpandedCategory(null);
+      } },
+    ]);
+  }
+
+  function resetHouseholdBudget() {
+    Alert.alert('Clear all budget data?', 'This deletes all categories, budgets, expenses and alerts for every household phone after sync. Your app and household names remain.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Clear all data', style: 'destructive', onPress: () => {
+        setData((current) => ({ ...current, categories: [], expenses: [], monthlyBudgets: [], alerts: [], resetId: uid() }));
+        learnedItems.current = {};
+        void AsyncStorage.removeItem('jv-budget-item-categories-v1');
+        setEditingBudgets({}); setCategoryNames({}); setExpandedCategory(null); setScreen('home');
+      } },
+    ]);
+  }
+
+  function openExpense(expense: Expense) {
+    setEditingExpense(expense);
+    setExpenseDraft({ merchant: expense.merchant, amount: (expense.amountCents / 100).toFixed(2), note: expense.note, categoryId: expense.categoryId });
+  }
+
+  function saveEditedExpense() {
+    if (!editingExpense) return;
+    const cents = Math.round(Number(expenseDraft.amount.replace(',', '.')) * 100);
+    if (!expenseDraft.merchant.trim() || !Number.isSafeInteger(cents) || cents <= 0 || !data.categories.some((item) => item.id === expenseDraft.categoryId)) {
+      Alert.alert('Check expense', 'Enter a merchant, positive amount and category.'); return;
+    }
+    setData((current) => {
+      const updated = { ...editingExpense, merchant: expenseDraft.merchant.trim(), note: expenseDraft.note.trim(), amountCents: cents, categoryId: expenseDraft.categoryId };
+      const without = { ...current, expenses: current.expenses.filter((item) => item.id !== updated.id) };
+      const category = current.categories.find((item) => item.id === updated.categoryId);
+      if (!category || !current.expenses.some((item) => item.id === updated.id)) return current;
+      const before = categorySpent(without, category.id, false);
+      const isCurrent = (updated.monthKey || updated.date.slice(0, 7)) === currentMonthKey();
+      const alerts = isCurrent && category.budgetCents > 0
+        ? crossedSpendThresholds(before, before + cents, category.budgetCents)
+          .map((threshold) => createBudgetAlert(category, category.budgetCents, before + cents, threshold, new Date().toISOString()))
+          .filter((alert) => !current.alerts.some((existing) => existing.id === alert.id)) : [];
+      return { ...current, expenses: current.expenses.map((item) => item.id === updated.id ? updated : item), alerts: [...alerts, ...current.alerts] };
+    });
+    setEditingExpense(null);
+  }
+
+  function deleteExpense(expense: Expense) {
+    Alert.alert('Delete expense?', expense.merchant + ' · ' + money(expense.amountCents) + ' will be removed from the household.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: () => {
+        setData((current) => ({ ...current, expenses: current.expenses.filter((item) => item.id !== expense.id) }));
+        setEditingExpense(null);
+      } },
+    ]);
+  }
+
   function updateBudget(category: Category) {
     const cents = Math.round(Number((editingBudgets[category.id] ?? `${category.budgetCents / 100}`).replace(',', '.')) * 100);
-    if (!Number.isFinite(cents) || cents <= 0) return;
+    const name = (categoryNames[category.id] ?? category.name).trim();
+    if (!Number.isSafeInteger(cents) || cents <= 0 || !name) { Alert.alert('Check category', 'Enter a name and positive budget.'); return; }
+    if (data.categories.some((item) => item.id !== category.id && item.name.toLowerCase() === name.toLowerCase())) {
+      Alert.alert('Category already exists', 'Choose a different name.'); return;
+    }
     setData((current) => {
       const existingCategory = current.categories.find((item) => item.id === category.id);
       if (!existingCategory) return current;
@@ -690,7 +873,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
         .filter((alert) => !alertIds.has(alert.id));
       return {
         ...current,
-        categories: current.categories.map((item) => item.id === category.id ? { ...item, budgetCents: cents } : item),
+        categories: current.categories.map((item) => item.id === category.id ? { ...item, name, budgetCents: cents } : item),
         monthlyBudgets: [
           ...current.monthlyBudgets.filter((item) => item.id !== `${currentMonthKey()}:${category.id}`),
           { id: `${currentMonthKey()}:${category.id}`, monthKey: currentMonthKey(), categoryId: category.id, budgetCents: cents },
@@ -733,7 +916,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
           <View style={styles.topline}>
             <View style={styles.headerTitleBlock}>
               <Text style={styles.eyebrow} numberOfLines={1}>{data.appTitle}</Text>
-              <Text style={styles.greeting}>{screen === 'receipt' ? 'Add expense' : screen === 'budgets' ? 'Monthly budgets' : screen === 'notifications' ? 'Notifications' : screen === 'settings' ? 'Household settings' : greeting}</Text>
+              <Text style={styles.greeting}>{screen === 'dashboard' ? 'Dashboard' : screen === 'receipt' ? 'Add expense' : screen === 'budgets' ? 'Monthly budgets' : screen === 'notifications' ? 'Notifications' : screen === 'settings' ? 'Household settings' : greeting}</Text>
             </View>
             <View style={styles.headerActions}>
               <Pressable accessibilityRole="button" accessibilityLabel={`Open notifications, ${unreadAlerts} unread`} onPress={() => setScreen('notifications')} style={styles.bellButton}>
@@ -851,6 +1034,9 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
             </>
           )}
 
+          {screen === 'dashboard' && <BudgetDashboard categories={data.categories} expenses={data.expenses}
+            budgets={data.monthlyBudgets} month={currentMonthKey()} />}
+
           {screen === 'budgets' && (
             <>
               <View style={styles.monthSummary}>
@@ -868,6 +1054,8 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                       <Text style={styles.budgetEditSpent}>{money(spent)} spent this month</Text>
                     </View>
                   </View>
+                  <Field label="CATEGORY NAME" value={categoryNames[category.id] ?? category.name} placeholder="Category name"
+                    onChangeText={(name) => setCategoryNames((current) => ({ ...current, [category.id]: name }))} />
                   <View style={styles.budgetControls}>
                     <View style={styles.budgetInputWrap}><Text style={styles.currencySymbol}>$</Text><TextInput
                       accessibilityLabel={`${category.name} monthly budget`}
@@ -878,6 +1066,17 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                     /></View>
                     <Pressable accessibilityRole="button" accessibilityLabel={`Save ${category.name} budget`} style={styles.saveBudgetButton} onPress={() => updateBudget(category)}><Text style={styles.saveBudgetText}>Save</Text></Pressable>
                   </View>
+                  <View style={styles.manageActions}>
+                    <Pressable onPress={() => setExpandedCategory(expandedCategory === category.id ? null : category.id)}><Text style={styles.linkText}>{expandedCategory === category.id ? 'Hide expenses' : 'Manage expenses'}</Text></Pressable>
+                    <Pressable onPress={() => deleteCategory(category)}><Text style={styles.dangerText}>Delete category</Text></Pressable>
+                  </View>
+                  {expandedCategory === category.id && <View>
+                    {data.expenses.filter((expense) => expense.categoryId === category.id).map((expense) => <Pressable key={expense.id} style={styles.expenseManageRow} onPress={() => openExpense(expense)}>
+                      <View style={styles.expenseMain}><Text style={styles.expenseMerchant}>{expense.merchant}</Text><Text style={styles.expenseMeta}>{dateText(expense.date)} · {money(expense.amountCents)}</Text></View>
+                      <Ionicons name="create-outline" size={21} color={palette.green} />
+                    </Pressable>)}
+                    {!data.expenses.some((expense) => expense.categoryId === category.id) && <Text style={styles.chartCaption}>No expenses in this category.</Text>}
+                  </View>}
                 </View>;
               })}
               <Text style={styles.formSectionTitle}>Add a category</Text>
@@ -888,7 +1087,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                   <PrimaryButton label="Add" onPress={addCategory} compact />
                 </View>
               </View>
-              <View style={styles.tipCard}><Text style={styles.tipIcon}>✦</Text><Text style={styles.tipCopy}>You can adjust category budgets anytime. Changes are saved on this device.</Text></View>
+              <View style={styles.tipCard}><Text style={styles.tipIcon}>✦</Text><Text style={styles.tipCopy}>Edit a category name or budget and tap Save. Manage expenses to edit or delete individual entries.</Text></View>
             </>
           )}
 
@@ -931,6 +1130,22 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                 <Field label="HOUSEHOLD NAME" value={householdDraft} placeholder="My household" onChangeText={setHouseholdDraft} />
               </View>
               <PrimaryButton label="Save settings" onPress={saveSettings} />
+              <View style={styles.formCard}>
+                <View style={styles.manageActions}><Text style={styles.budgetEditName}>Show tour on launch</Text><Switch value={tourEnabled} onValueChange={changeTourEnabled} /></View>
+                <Pressable onPress={() => setTourVisible(true)}><Text style={styles.linkText}>Replay app tour</Text></Pressable>
+              </View>
+              <View style={styles.formCard}>
+                <Text style={styles.budgetEditName}>Household sync</Text>
+                <Text style={styles.chartCaption}>{syncState}</Text>
+                <Text style={styles.chartCaption}>{lastSynced ? 'Last checked ' + lastSynced.toLocaleTimeString() : 'No successful sync in this session yet.'}</Text>
+                <Text style={styles.chartCaption}>Changes sync after saving, on foreground and reconnect, and every 2 minutes while open.</Text>
+                <Pressable onPress={() => setRetrySync((value) => value + 1)}><Text style={styles.linkText}>Sync now</Text></Pressable>
+              </View>
+              <View style={styles.formCard}>
+                <Text style={styles.budgetEditName}>Start over</Text>
+                <Text style={styles.chartCaption}>Clear shared categories, budgets, expenses and alerts for all months.</Text>
+                <Pressable onPress={resetHouseholdBudget}><Text style={styles.dangerText}>Clear all budget data</Text></Pressable>
+              </View>
               <Text style={styles.privacyFootnote}>{isPreview ? 'Preview changes reset when the page reloads.' : syncState}</Text>
               {!isPreview && <Pressable accessibilityRole="button" onPress={() => { void onSignOut(); }} style={styles.signOutButton}><Text style={styles.linkText}>Sign out</Text></Pressable>}
             </>
@@ -950,15 +1165,25 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
               </View>
               <View style={styles.reviewHeader}><Text style={styles.formSectionTitle}>Expense details</Text><View style={styles.reviewBadge}><Text style={styles.reviewBadgeText}>CHECK BEFORE SAVING</Text></View></View>
               <View style={styles.formCard}>
-                <Field label="STORE OR MERCHANT" value={merchant} placeholder="e.g. Fresh Market" onChangeText={setMerchant} />
+                <Field label="STORE OR MERCHANT" value={merchant} placeholder="e.g. Fresh Market" onChangeText={(value) => {
+                  setMerchant(value);
+                  if (reviewItems) setReviewItems(reviewItems.map((item) => ({ ...item, needsReview: true })));
+                }} />
                 <Field label="TOTAL" value={amount} placeholder="0.00" keyboardType="decimal-pad" onChangeText={setAmount} money />
-                <View style={styles.fieldBlock}>
+                {reviewItems === null && <View style={styles.fieldBlock}>
                   <Text style={styles.fieldLabel}>CATEGORY</Text>
                   <View style={styles.categoryChoices}>{data.categories.map((category) => <Pressable key={category.id} onPress={() => setSelectedCategory(category.id)} style={[styles.categoryChoice, selectedCategory === category.id && styles.categoryChoiceActive]}><View style={[styles.choiceMark, { backgroundColor: category.color }]} /><Text style={[styles.categoryChoiceText, selectedCategory === category.id && styles.categoryChoiceTextActive]}>{category.name}</Text></Pressable>)}</View>
-                </View>
-                <Field label="NOTE (OPTIONAL)" value={note} placeholder="What was this for?" onChangeText={setNote} />
+                </View>}
+                {reviewItems === null && <Field label="NOTE (OPTIONAL)" value={note} placeholder="What was this for?" onChangeText={setNote} />}
               </View>
-              <PrimaryButton label="Save expense" onPress={saveExpense} />
+              {reviewItems !== null ? <ReceiptReview merchant={merchant} items={reviewItems} categories={data.categories}
+                onChange={setReviewItems} onSuggest={(item) => {
+                  const suggestion = suggestItem(merchant, item, data.categories, learnedItems.current);
+                  return { categoryId: suggestion.categoryId, needsReview: suggestion.uncertain };
+                }} onAdd={() => setReviewItems([...reviewItems, { id: uid(), name: '', productNumber: '', amountCents: 0, price: '', categoryId: '', needsReview: true }])}
+                onSingle={() => setReviewItems(null)} onAllocate={distributeReceiptDifference} onSave={saveReviewedReceipt}
+                totalCents={Math.round(Number(amount.replace(',', '.')) * 100) || 0} />
+                : <PrimaryButton label="Save expense" onPress={saveExpense} />}
               <Text style={styles.privacyFootnote}>Budget data is stored on this device.</Text>
             </>
           )}
@@ -967,9 +1192,29 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
           <NavItem label="Overview" icon="grid-outline" active={screen === 'home'} onPress={() => setScreen('home')} />
           <NavItem label="Budgets" icon="pie-chart-outline" active={screen === 'budgets'} onPress={() => setScreen('budgets')} />
           <Pressable accessibilityRole="button" accessibilityLabel="Add receipt" style={styles.addTab} onPress={() => setScreen('receipt')}><Ionicons name="add" size={30} color="#FFFFFF" /></Pressable>
-          <NavItem label="Alerts" icon="notifications-outline" active={screen === 'notifications'} onPress={() => setScreen('notifications')} />
+          <NavItem label="Dashboard" icon="bar-chart-outline" active={screen === 'dashboard'} onPress={() => setScreen('dashboard')} />
           <NavItem label="Settings" icon="settings-outline" active={screen === 'settings'} onPress={() => setScreen('settings')} />
         </View>
+        <AppTour visible={tourVisible} enabled={tourEnabled} onEnabled={changeTourEnabled} onClose={closeTour} />
+        <Modal visible={editingExpense !== null} animationType="slide" onRequestClose={() => setEditingExpense(null)}>
+          <SystemSafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>
+            <ScrollView contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
+              <Text style={styles.greeting}>Edit expense</Text>
+              <View style={styles.formCard}>
+                <Field label="MERCHANT" value={expenseDraft.merchant} placeholder="Merchant" onChangeText={(merchant) => setExpenseDraft((current) => ({ ...current, merchant }))} />
+                <Field label="AMOUNT" value={expenseDraft.amount} placeholder="0.00" keyboardType="decimal-pad" money onChangeText={(amount) => setExpenseDraft((current) => ({ ...current, amount }))} />
+                <Field label="NOTE" value={expenseDraft.note} placeholder="Description" onChangeText={(note) => setExpenseDraft((current) => ({ ...current, note }))} />
+                <View style={styles.fieldBlock}><Text style={styles.fieldLabel}>CATEGORY</Text>
+                  <View style={styles.categoryChoices}>{data.categories.map((category) => <Pressable key={category.id} onPress={() => setExpenseDraft((current) => ({ ...current, categoryId: category.id }))}
+                    style={[styles.categoryChoice, expenseDraft.categoryId === category.id && styles.categoryChoiceActive]}><Text style={styles.categoryChoiceText}>{category.name}</Text></Pressable>)}</View>
+                </View>
+              </View>
+              <PrimaryButton label="Save expense" onPress={saveEditedExpense} />
+              <View style={styles.manageActions}><Pressable onPress={() => setEditingExpense(null)}><Text style={styles.linkText}>Cancel</Text></Pressable>
+                <Pressable onPress={() => { if (editingExpense) deleteExpense(editingExpense); }}><Text style={styles.dangerText}>Delete expense</Text></Pressable></View>
+            </ScrollView>
+          </SystemSafeAreaView>
+        </Modal>
       </View>
     </View>
   );
@@ -1097,6 +1342,9 @@ const styles = StyleSheet.create({
   monthBadge: { backgroundColor: '#354E73', borderRadius: 10, paddingHorizontal: 9, paddingVertical: 6 },
   monthBadgeText: { color: '#E5EFFF', fontWeight: '700', fontSize: 12 },
   formSectionTitle: { color: palette.ink, fontSize: 18, fontWeight: '700' },
+  manageActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10, gap: 8 },
+  dangerText: { color: '#A33F32', fontSize: 14, fontWeight: '700', paddingVertical: 6 },
+  expenseManageRow: { flexDirection: 'row', alignItems: 'center', borderTopWidth: 1, borderColor: palette.line, paddingVertical: 12 },
   budgetEditCard: { backgroundColor: palette.card, borderRadius: 14, borderWidth: 1, borderColor: '#EDF0EC', padding: 12, marginTop: 9 },
   budgetEditHeader: { flexDirection: 'row', alignItems: 'center' },
   budgetCategoryIcon: { width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center', marginRight: 11 },
