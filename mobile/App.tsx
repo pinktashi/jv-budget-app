@@ -1,4 +1,6 @@
 import { StatusBar } from 'expo-status-bar';
+import { Ionicons } from '@expo/vector-icons';
+import { SafeAreaProvider, SafeAreaView as SystemSafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import * as SQLite from 'expo-sqlite';
 import TextRecognition from '@react-native-ml-kit/text-recognition';
@@ -12,13 +14,13 @@ import { HouseholdSyncConflictError, syncHouseholdData } from './s3Sync';
 import { mergeHouseholdData } from './householdSync.mjs';
 import { parseReceiptText } from './receiptParser.mjs';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ComponentProps } from 'react';
 import {
   AppState,
   Alert,
   Image,
   Platform,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
@@ -58,18 +60,29 @@ type AppData = {
 };
 
 const palette = {
-  ink: '#1F352E',
-  muted: '#78867F',
-  canvas: '#F5F7F2',
+  ink: '#182742',
+  muted: '#536580',
+  canvas: '#F3F6FB',
   card: '#FFFFFF',
-  line: '#E7ECE6',
-  green: '#326B55',
-  greenWash: '#E9F2EB',
-  coral: '#D9785E',
-  coralWash: '#FFF0EB',
-  gold: '#CDA84F',
-  blue: '#7394A0',
+  line: '#DCE4EF',
+  green: '#087E81',
+  greenWash: '#DFF4F1',
+  coral: '#C05D42',
+  coralWash: '#FFF0E8',
+  gold: '#B77A18',
+  blue: '#5269BD',
 };
+
+type IconName = ComponentProps<typeof Ionicons>['name'];
+function categoryIcon(name: string): IconName {
+  const text = name.toLowerCase();
+  if (/grocer|market|food|shop/.test(text)) return 'basket-outline';
+  if (/din|restaurant|coffee|cafe/.test(text)) return 'restaurant-outline';
+  if (/transport|car|fuel|travel|gas/.test(text)) return 'car-outline';
+  if (/home|rent|bill|utilit/.test(text)) return 'home-outline';
+  if (/health|medical|fitness/.test(text)) return 'heart-outline';
+  return 'pricetag-outline';
+}
 
 const demoData: AppData = {
   appTitle: 'JV BUDGET',
@@ -709,32 +722,29 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
   }
 
   if (!ready) {
-    return <SafeAreaView style={styles.loading}><Text style={styles.loadingText}>Opening your household budget…</Text></SafeAreaView>;
+    return <View style={styles.loading}><Text style={styles.loadingText}>Opening your household budget…</Text></View>;
   }
 
-  const greeting = isPreview ? 'Good morning, Tanisha' : 'Your household budget';
+  const greeting = 'Overview';
   return (
-    <SafeAreaView style={styles.safeArea}>
+    <View style={styles.safeArea}>
       <View style={styles.phone}>
-        <StatusBar style="dark" />
         <ScrollView contentContainerStyle={styles.page} showsVerticalScrollIndicator={false}>
           <View style={styles.topline}>
-            <View>
-              <Text style={styles.eyebrow}>{data.appTitle} · {monthDisplay(isPreview)}</Text>
-              <Text style={styles.greeting}>{screen === 'receipt' ? 'Review receipt' : screen === 'budgets' ? 'Monthly budgets' : screen === 'notifications' ? 'Notifications' : screen === 'settings' ? 'Household settings' : greeting}</Text>
+            <View style={styles.headerTitleBlock}>
+              <Text style={styles.eyebrow} numberOfLines={1}>{data.appTitle}</Text>
+              <Text style={styles.greeting}>{screen === 'receipt' ? 'Add expense' : screen === 'budgets' ? 'Monthly budgets' : screen === 'notifications' ? 'Notifications' : screen === 'settings' ? 'Household settings' : greeting}</Text>
             </View>
             <View style={styles.headerActions}>
               <Pressable accessibilityRole="button" accessibilityLabel={`Open notifications, ${unreadAlerts} unread`} onPress={() => setScreen('notifications')} style={styles.bellButton}>
-                <Text style={styles.bellGlyph}>♧</Text>
+                <Ionicons name="notifications-outline" size={23} color={palette.ink} />
                 {unreadAlerts > 0 && <View style={styles.bellBadge}><Text style={styles.bellBadgeText}>{unreadAlerts}</Text></View>}
               </Pressable>
-              <View style={styles.avatar}><Text style={styles.avatarText}>T</Text></View>
             </View>
           </View>
           <View style={styles.householdLine}>
-            <View style={styles.householdDot} />
+            <Ionicons name="people-outline" size={17} color={palette.muted} />
             <Text style={styles.householdName}>{data.householdName}</Text>
-            <Text style={styles.memberText}>{isPreview ? '3 members' : 'This device'}</Text>
           </View>
           {storageError && <Text accessibilityRole="alert" style={styles.storageWarning}>{storageError}</Text>}
 
@@ -742,23 +752,25 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
             <>
               <View style={styles.hero}>
                 <View style={styles.heroTop}>
-                  <Text style={styles.heroLabel}>{totalLeft >= 0 ? 'LEFT IN THIS MONTH’S BUDGET' : 'OVER THIS MONTH’S PLAN'}</Text>
+                  <Text style={styles.heroLabel}>{totalLeft >= 0 ? 'Available this month' : 'Over budget'}</Text>
                   <View style={styles.monthPill}><Text style={styles.monthPillText}>{monthDisplay(isPreview, true)}</Text></View>
                 </View>
                 <Text style={styles.heroAmount}>{totalLeft < 0 ? '−' : ''}{money(Math.abs(totalLeft))}</Text>
-                <Text style={styles.heroSub}>of {money(totalBudget)} planned across {data.categories.length} categories</Text>
-                <View style={styles.heroRule} />
+                <Text style={styles.heroSub}>of {money(totalBudget)} planned</Text>
+                <View style={styles.heroTrack}>
+                  <View style={[styles.heroProgress, { width: `${totalBudget ? Math.min(100, totalSpent / totalBudget * 100) : 0}%` }]} />
+                </View>
                 <View style={styles.heroStats}>
-                  <View><Text style={styles.statLabel}>SPENT</Text><Text style={styles.statValue}>{money(totalSpent)}</Text></View>
+                  <View><Text style={styles.statLabel}>Spent</Text><Text style={styles.statValue}>{money(totalSpent)}</Text></View>
                   <View style={styles.statDivider} />
-                  <View><Text style={styles.statLabel}>BUDGET USED</Text><Text style={styles.statValue}>{totalBudget ? `${Math.round(totalSpent / totalBudget * 100)}%` : '0%'}</Text></View>
-                  <View style={styles.statIcon}><Text style={styles.statIconText}>↗</Text></View>
+                  <View><Text style={styles.statLabel}>Budget used</Text><Text style={styles.statValue}>{totalBudget ? `${Math.round(totalSpent / totalBudget * 100)}%` : '0%'}</Text></View>
+                  <Ionicons name="wallet-outline" size={28} color="#A9C8E6" style={styles.heroWallet} />
                 </View>
               </View>
 
               {thresholdCategories.length > 0 && (
                 <View style={styles.alertCard}>
-                  <View style={styles.alertIcon}><Text style={styles.alertIconText}>!</Text></View>
+                  <View style={styles.alertIcon}><Ionicons name="alert-circle-outline" size={23} color="#A64D37" /></View>
                   <View style={styles.alertCopy}>
                     <Text style={styles.alertTitle}>{thresholdCategories[0].name} {((spentByCategory[thresholdCategories[0].id] ?? 0) >= thresholdCategories[0].budgetCents) ? 'is over budget' : `is at ${Math.floor((spentByCategory[thresholdCategories[0].id] ?? 0) / thresholdCategories[0].budgetCents * 100)}% of budget`}</Text>
                     <Text style={styles.alertSub}>You’ve spent {money(spentByCategory[thresholdCategories[0].id] ?? 0)} of {money(thresholdCategories[0].budgetCents)}.</Text>
@@ -785,7 +797,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                     const nearLimit = percent >= 0.8;
                     return (
                       <View key={category.id} style={[styles.categoryRow, index === data.categories.length - 1 && styles.noBorder]}>
-                        <View style={[styles.categoryIcon, { backgroundColor: `${category.color}19` }]}><View style={[styles.categoryMark, { backgroundColor: category.color }]} /></View>
+                        <View style={[styles.categoryIcon, { backgroundColor: `${category.color}19` }]}><Ionicons name={categoryIcon(category.name)} size={24} color={category.color} /></View>
                         <View style={styles.categoryMain}>
                           <View style={styles.categoryTitleRow}><Text style={styles.categoryName}>{category.name}</Text><Text style={[styles.categoryPercent, nearLimit && styles.warningText]}>{Math.round(percent * 100)}%</Text></View>
                           <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${Math.min(percent, 1) * 100}%`, backgroundColor: nearLimit ? palette.coral : category.color }]} /></View>
@@ -829,7 +841,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                 {(isPreview ? demoData.expenses : data.expenses).slice(0, 3).map((expense, index, list) => {
                   const category = data.categories.find((item) => item.id === expense.categoryId);
                   return <View key={expense.id} style={[styles.expenseRow, index === list.length - 1 && styles.noBorder]}>
-                    <View style={[styles.expenseIcon, { backgroundColor: `${category?.color ?? palette.green}19` }]}><Text style={styles.expenseIconText}>{expense.merchant.slice(0, 1)}</Text></View>
+                    <View style={[styles.expenseIcon, { backgroundColor: `${category?.color ?? palette.green}19` }]}><Ionicons name={categoryIcon(category?.name ?? '')} size={21} color={category?.color ?? palette.green} /></View>
                     <View style={styles.expenseMain}><Text style={styles.expenseMerchant}>{expense.merchant}</Text><Text style={styles.expenseMeta}>{category?.name ?? 'Uncategorized'} · {dateText(expense.date)}</Text></View>
                     <Text style={styles.expenseAmount}>−{money(expense.amountCents)}</Text>
                   </View>;
@@ -841,10 +853,6 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
 
           {screen === 'budgets' && (
             <>
-              <View style={styles.introBlock}>
-                <Text style={styles.introTitle}>Plan the month together.</Text>
-      <Text style={styles.introText}>Set category targets and track this month’s shared household expenses.</Text>
-              </View>
               <View style={styles.monthSummary}>
                 <View><Text style={styles.monthSummaryLabel}>TOTAL MONTHLY PLAN</Text><Text style={styles.monthSummaryAmount}>{money(totalBudget)}</Text></View>
                 <View style={styles.monthBadge}><Text style={styles.monthBadgeText}>{monthDisplay(isPreview).split(' ')[0]}</Text></View>
@@ -854,7 +862,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                 const spent = spentByCategory[category.id] ?? 0;
                 return <View key={category.id} style={styles.budgetEditCard}>
                   <View style={styles.budgetEditHeader}>
-                    <View style={[styles.budgetEditMark, { backgroundColor: category.color }]} />
+                    <View style={[styles.budgetCategoryIcon, { backgroundColor: `${category.color}19` }]}><Ionicons name={categoryIcon(category.name)} size={22} color={category.color} /></View>
                     <View style={styles.budgetEditMain}>
                       <Text style={styles.budgetEditName}>{category.name}</Text>
                       <Text style={styles.budgetEditSpent}>{money(spent)} spent this month</Text>
@@ -868,7 +876,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                       onChangeText={(value) => setEditingBudgets((current) => ({ ...current, [category.id]: value }))}
                       style={styles.budgetInput}
                     /></View>
-                    <Pressable accessibilityRole="button" accessibilityLabel={`Save ${category.name} budget`} style={styles.saveBudgetButton} onPress={() => updateBudget(category)}><Text style={styles.saveBudgetText}>Save monthly budget</Text></Pressable>
+                    <Pressable accessibilityRole="button" accessibilityLabel={`Save ${category.name} budget`} style={styles.saveBudgetButton} onPress={() => updateBudget(category)}><Text style={styles.saveBudgetText}>Save</Text></Pressable>
                   </View>
                 </View>;
               })}
@@ -886,10 +894,6 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
 
           {screen === 'notifications' && (
             <>
-              <View style={styles.introBlock}>
-                <Text style={styles.introTitle}>Latest budget updates</Text>
-                <Text style={styles.introText}>Important budget messages stay in this app. They won’t appear as phone notifications.</Text>
-              </View>
               <View style={styles.inboxSummary}>
                 <View style={styles.inboxCountCircle}><Text style={styles.inboxCountText}>{unreadAlerts}</Text></View>
                 <View style={styles.inboxSummaryCopy}><Text style={styles.inboxSummaryTitle}>{unreadAlerts === 1 ? '1 unread update' : `${unreadAlerts} unread updates`}</Text><Text style={styles.inboxSummarySub}>Budget alerts for the household</Text></View>
@@ -907,7 +911,7 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
                     const category = data.categories.find((item) => item.id === alert.categoryId);
                     const isUnread = !alert.readAt;
                     return <View key={alert.id} style={[styles.notificationRow, index === alerts.length - 1 && styles.noBorder]}>
-                      <View style={[styles.notificationIcon, alert.kind === 'overspent' && styles.notificationIconOver]}><Text style={[styles.notificationIconText, alert.kind === 'overspent' && styles.notificationIconTextOver]}>{alert.kind === 'overspent' ? '!' : '↗'}</Text></View>
+                      <View style={[styles.notificationIcon, alert.kind === 'overspent' && styles.notificationIconOver]}><Ionicons name={alert.kind === 'overspent' ? 'alert-circle-outline' : 'trending-up-outline'} size={22} color={alert.kind === 'overspent' ? '#A64D37' : palette.green} /></View>
                       <View style={styles.notificationMain}>
                         <View style={styles.notificationTitleLine}><Text style={styles.notificationTitle}>{alert.title}</Text>{isUnread && <View style={styles.unreadDot} />}</View>
                         <Text style={styles.notificationMessage}>{alert.message}</Text>
@@ -922,10 +926,6 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
 
           {screen === 'settings' && (
             <>
-              <View style={styles.introBlock}>
-                <Text style={styles.introTitle}>Make it yours.</Text>
-              <Text style={styles.introText}>Choose the app title and household name shown across the app. Settings sync with the shared household.</Text>
-              </View>
               <View style={styles.formCard}>
                 <Field label="APP TITLE" value={titleDraft} placeholder="JV Budget" onChangeText={setTitleDraft} />
                 <Field label="HOUSEHOLD NAME" value={householdDraft} placeholder="My household" onChangeText={setHouseholdDraft} />
@@ -938,14 +938,10 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
 
           {screen === 'receipt' && (
             <>
-              <View style={styles.receiptIntro}>
-                <Text style={styles.introTitle}>Add a receipt</Text>
-                <Text style={styles.introText}>Take a photo or choose one from your phone, then check the details before saving.</Text>
-              </View>
               <View style={styles.scanCard}>
-                {receiptUri ? <Image source={{ uri: receiptUri }} style={styles.receiptImage} resizeMode="cover" /> : isPreview ? <View style={styles.sampleReceipt}><Text style={styles.sampleReceiptTitle}>FRESH MARKET</Text><View style={styles.sampleReceiptRule} /><Text style={styles.sampleReceiptText}>Produce and pantry</Text><Text style={styles.sampleReceiptText}>3 items             $86.40</Text><View style={styles.sampleReceiptRule} /><Text style={styles.sampleReceiptTotal}>TOTAL     $86.40</Text></View> : <View style={styles.cameraCircle}><Text style={styles.cameraGlyph}>⌗</Text></View>}
+                {receiptUri ? <Image source={{ uri: receiptUri }} style={styles.receiptImage} resizeMode="cover" /> : <View style={styles.cameraCircle}><Ionicons name="scan-outline" size={36} color={palette.green} /></View>}
                 <Text style={styles.scanTitle}>{receiptUri ? 'Receipt photo selected' : 'Scan or choose receipt photo'}</Text>
-                <Text style={styles.scanSub}>{isPreview ? 'OCR is processed locally; check details before saving.' : Platform.OS === 'web' ? 'Receipt photo stays on this device. OCR is available in the iOS and Android app.' : 'Receipt photo and OCR stay on this device.'}</Text>
+                <Text style={styles.scanSub}>Your photo stays on this device.</Text>
                 {(scanningReceipt || receiptScanMessage) && <Text accessibilityLiveRegion="polite" style={styles.chartCaption}>{scanningReceipt ? 'Reading receipt on this device…' : receiptScanMessage}</Text>}
                 <View style={styles.photoActions}>
                   <Pressable accessibilityRole="button" onPress={takeReceiptPhoto} style={styles.chooseButton}><Text style={styles.chooseButtonText}>TAKE PHOTO</Text></Pressable>
@@ -968,14 +964,14 @@ function BudgetApp({ onSignOut }: { onSignOut: () => Promise<void> }) {
           )}
         </ScrollView>
         <View style={styles.bottomNav}>
-          <NavItem label="Overview" icon="◫" active={screen === 'home'} onPress={() => setScreen('home')} />
-          <NavItem label="Budgets" icon="▤" active={screen === 'budgets'} onPress={() => setScreen('budgets')} />
-          <Pressable accessibilityRole="button" accessibilityLabel="Add receipt" style={styles.addTab} onPress={() => setScreen('receipt')}><Text style={styles.addTabPlus}>+</Text></Pressable>
-          <NavItem label="Alerts" icon="!" active={screen === 'notifications'} onPress={() => setScreen('notifications')} />
-          <NavItem label="Settings" icon="⚙" active={screen === 'settings'} onPress={() => setScreen('settings')} />
+          <NavItem label="Overview" icon="grid-outline" active={screen === 'home'} onPress={() => setScreen('home')} />
+          <NavItem label="Budgets" icon="pie-chart-outline" active={screen === 'budgets'} onPress={() => setScreen('budgets')} />
+          <Pressable accessibilityRole="button" accessibilityLabel="Add receipt" style={styles.addTab} onPress={() => setScreen('receipt')}><Ionicons name="add" size={30} color="#FFFFFF" /></Pressable>
+          <NavItem label="Alerts" icon="notifications-outline" active={screen === 'notifications'} onPress={() => setScreen('notifications')} />
+          <NavItem label="Settings" icon="settings-outline" active={screen === 'settings'} onPress={() => setScreen('settings')} />
         </View>
       </View>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -983,8 +979,8 @@ function PrimaryButton({ label, onPress, compact = false }: { label: string; onP
   return <Pressable accessibilityRole="button" style={[styles.primaryButton, compact && styles.primaryButtonCompact]} onPress={onPress}><Text style={styles.primaryButtonText}>{label}</Text>{!compact && <Text style={styles.primaryButtonArrow}>→</Text>}</Pressable>;
 }
 
-function NavItem({ label, icon, active, onPress }: { label: string; icon: string; active: boolean; onPress: () => void }) {
-  return <Pressable accessibilityRole="button" onPress={onPress} style={styles.navItem}><Text style={[styles.navIcon, active && styles.navActive]}>{icon}</Text><Text style={[styles.navLabel, active && styles.navActive]}>{label}</Text></Pressable>;
+function NavItem({ label, icon, active, onPress }: { label: string; icon: IconName; active: boolean; onPress: () => void }) {
+  return <Pressable accessibilityRole="button" accessibilityState={{ selected: active }} onPress={onPress} style={styles.navItem}><Ionicons name={icon} size={23} color={active ? palette.green : palette.muted} /><Text style={[styles.navLabel, active && styles.navActive]}>{label}</Text></Pressable>;
 }
 
 function Legend({ color, label }: { color: string; label: string }) {
@@ -996,127 +992,132 @@ function Field({ label, value, placeholder, onChangeText, keyboardType, money: i
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: '#E9EEE8' },
-  phone: { flex: 1, width: '100%', maxWidth: 460, alignSelf: 'center', backgroundColor: palette.canvas, overflow: 'hidden' },
+  heroWallet: { marginLeft: 'auto' },
+  heroProgress: { height: 7, backgroundColor: '#61D7C5', borderRadius: 6 },
+  heroTrack: { height: 7, backgroundColor: '#405779', borderRadius: 6, overflow: 'hidden', marginTop: 20, marginBottom: 16 },
+  headerTitleBlock: { flex: 1, marginRight: 12 },
+  safeArea: { flex: 1, backgroundColor: palette.canvas },
+  phone: { flex: 1, width: '100%', maxWidth: 480, alignSelf: 'center', backgroundColor: palette.canvas },
   loading: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: palette.canvas },
   loadingText: { color: palette.muted, fontSize: 15 },
-  page: { paddingHorizontal: 22, paddingTop: 18, paddingBottom: 32 },
+  page: { paddingHorizontal: 22, paddingTop: 18, paddingBottom: 28 },
   topline: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  eyebrow: { color: palette.muted, fontSize: 10, letterSpacing: 1.2, fontWeight: '700' },
-  greeting: { color: palette.ink, fontSize: 23, fontWeight: '700', marginTop: 7, letterSpacing: -0.5 },
+  eyebrow: { color: palette.green, fontSize: 13, letterSpacing: 1.4, fontWeight: '700' },
+  greeting: { color: palette.ink, fontSize: 32, fontWeight: '700', marginTop: 3, letterSpacing: -1 },
   avatar: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center', backgroundColor: '#DCE9DF', borderWidth: 1, borderColor: '#C8D9CC' },
   avatarText: { fontWeight: '700', fontSize: 15, color: palette.green },
-  bellButton: { width: 36, height: 36, borderRadius: 12, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#E5EBE5', alignItems: 'center', justifyContent: 'center' },
+  bellButton: { width: 46, height: 46, borderRadius: 16, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: palette.line, alignItems: 'center', justifyContent: 'center' },
   bellGlyph: { color: palette.green, fontSize: 17, fontWeight: '700' },
   bellBadge: { position: 'absolute', top: -5, right: -5, minWidth: 16, height: 16, borderRadius: 8, backgroundColor: palette.coral, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 3, borderWidth: 1, borderColor: '#FFFFFF' },
   bellBadgeText: { color: '#FFFFFF', fontSize: 8, fontWeight: '700' },
-  householdLine: { flexDirection: 'row', alignItems: 'center', marginTop: 11, marginBottom: 20 },
+  householdLine: { flexDirection: 'row', alignItems: 'center', gap: 7, marginTop: 6, marginBottom: 21 },
   storageWarning: { color: '#8B4438', backgroundColor: palette.coralWash, borderRadius: 10, padding: 11, marginBottom: 14, fontSize: 12, lineHeight: 17 },
   householdDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: palette.green, marginRight: 8 },
-  householdName: { color: palette.muted, fontSize: 12, fontWeight: '600' },
+  householdName: { color: palette.muted, fontSize: 15, fontWeight: '500', flexShrink: 1 },
   memberText: { color: '#A1AAA4', fontSize: 11, marginLeft: 8 },
-  hero: { backgroundColor: palette.green, borderRadius: 20, padding: 20, overflow: 'hidden' },
+  hero: { backgroundColor: '#20375D', borderRadius: 26, padding: 22, overflow: 'hidden' },
   heroTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  heroLabel: { color: '#C9DCD0', letterSpacing: 1, fontWeight: '700', fontSize: 9 },
-  monthPill: { backgroundColor: '#477963', borderRadius: 10, paddingHorizontal: 9, paddingVertical: 5 },
-  monthPillText: { color: '#F0F6F0', fontSize: 9, letterSpacing: 0.6, fontWeight: '700' },
-  heroAmount: { color: '#FFFFFF', fontSize: 38, fontWeight: '700', letterSpacing: -1.2, marginTop: 13 },
-  heroSub: { color: '#D4E4D9', fontSize: 12, marginTop: 3 },
+  heroLabel: { color: '#DAE8FB', fontSize: 16, fontWeight: '600', flexShrink: 1 },
+  monthPill: { backgroundColor: '#354E73', borderRadius: 12, paddingHorizontal: 10, paddingVertical: 6 },
+  monthPillText: { color: '#E5EFFF', fontSize: 12, fontWeight: '700' },
+  heroAmount: { color: '#FFFFFF', fontSize: 42, fontWeight: '700', letterSpacing: -1.8, marginTop: 9 },
+  heroSub: { color: '#C4D5ED', fontSize: 15, marginTop: 1 },
   heroRule: { height: 1, backgroundColor: '#5A866F', marginTop: 18, marginBottom: 14 },
   heroStats: { flexDirection: 'row', alignItems: 'center', gap: 18 },
-  statLabel: { color: '#BDD4C5', fontSize: 8, fontWeight: '700', letterSpacing: 0.9 },
-  statValue: { color: '#FFFFFF', fontSize: 14, fontWeight: '600', marginTop: 5 },
-  statDivider: { height: 27, width: 1, backgroundColor: '#5A866F' },
+  statLabel: { color: '#C4D5ED', fontSize: 13, fontWeight: '500' },
+  statValue: { color: '#FFFFFF', fontSize: 19, fontWeight: '700', marginTop: 3 },
+  statDivider: { height: 32, width: 1, backgroundColor: '#516788' },
   statIcon: { marginLeft: 'auto', height: 30, width: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: '#477963' },
   statIconText: { color: '#E7F2E9', fontSize: 18 },
-  alertCard: { flexDirection: 'row', alignItems: 'center', backgroundColor: palette.coralWash, borderWidth: 1, borderColor: '#F6D8CE', borderRadius: 14, padding: 12, marginTop: 13 },
-  alertIcon: { width: 29, height: 29, borderRadius: 15, backgroundColor: '#F6D8CE', alignItems: 'center', justifyContent: 'center', marginRight: 10 },
+  alertCard: { flexDirection: 'row', alignItems: 'center', backgroundColor: palette.coralWash, borderRadius: 16, padding: 14, marginTop: 14 },
+  alertIcon: { width: 38, height: 38, borderRadius: 13, backgroundColor: '#FFE0D0', alignItems: 'center', justifyContent: 'center', marginRight: 11 },
   alertIconText: { color: '#A64D37', fontWeight: '700', fontSize: 16 },
   alertCopy: { flex: 1 },
-  alertTitle: { color: '#793F31', fontWeight: '700', fontSize: 11 },
-  alertSub: { color: '#9A6659', fontSize: 10, marginTop: 3 },
+  alertTitle: { color: '#793F31', fontWeight: '700', fontSize: 15 },
+  alertSub: { color: '#875142', fontSize: 13, marginTop: 3 },
   alertChevron: { color: '#A86E60', fontSize: 20, marginLeft: 8 },
-  sectionHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 24, marginBottom: 11 },
-  sectionTitle: { color: palette.ink, fontSize: 16, fontWeight: '700', letterSpacing: -0.2 },
-  linkText: { color: palette.green, fontSize: 11, fontWeight: '700' },
-  sectionNote: { color: '#9AA69F', fontSize: 10 },
-  categoryCard: { borderRadius: 16, backgroundColor: palette.card, paddingHorizontal: 14, borderWidth: 1, borderColor: '#EDF0EC' },
-  categoryRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: '#EEF1ED' },
+  sectionHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 24, marginBottom: 12 },
+  sectionTitle: { color: palette.ink, fontSize: 21, fontWeight: '700', letterSpacing: -0.5 },
+  linkText: { color: palette.green, fontSize: 14, fontWeight: '700' },
+  sectionNote: { color: palette.muted, fontSize: 13 },
+  categoryCard: { borderRadius: 21, backgroundColor: palette.card, paddingHorizontal: 16, borderWidth: 1, borderColor: palette.line },
+  categoryRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 15, borderBottomWidth: 1, borderBottomColor: palette.line },
   noBorder: { borderBottomWidth: 0 },
-  categoryIcon: { width: 34, height: 34, borderRadius: 11, alignItems: 'center', justifyContent: 'center', marginRight: 11 },
+  categoryIcon: { width: 44, height: 44, borderRadius: 15, alignItems: 'center', justifyContent: 'center', marginRight: 13 },
   categoryMark: { width: 9, height: 9, borderRadius: 5 },
   categoryMain: { flex: 1 },
   categoryTitleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  categoryName: { color: palette.ink, fontSize: 12, fontWeight: '700' },
-  categoryPercent: { color: palette.muted, fontSize: 10, fontWeight: '700' },
+  categoryName: { color: palette.ink, fontSize: 17, fontWeight: '700', flexShrink: 1 },
+  categoryPercent: { color: palette.muted, fontSize: 14, fontWeight: '700' },
   warningText: { color: '#C65F46' },
-  progressTrack: { height: 5, borderRadius: 4, backgroundColor: '#EFF2EE', overflow: 'hidden', marginTop: 7 },
-  progressFill: { height: 5, borderRadius: 4 },
-  categoryMeta: { color: '#849089', fontSize: 9, marginTop: 6 },
+  progressTrack: { height: 7, borderRadius: 5, backgroundColor: '#E7EDF5', overflow: 'hidden', marginTop: 8 },
+  progressFill: { height: 7, borderRadius: 5 },
+  categoryMeta: { color: palette.muted, fontSize: 13, marginTop: 6 },
   metaDot: { color: '#B2BBB5' },
   chartCard: { backgroundColor: palette.card, borderRadius: 16, padding: 16, borderWidth: 1, borderColor: '#EDF0EC' },
   chartLegend: { flexDirection: 'row', gap: 14 },
   legendItem: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   legendSwatch: { width: 7, height: 7, borderRadius: 3 },
-  legendText: { color: '#839088', fontSize: 9 },
+  legendText: { color: palette.muted, fontSize: 13 },
   chartBars: { height: 132, flexDirection: 'row', justifyContent: 'space-around', alignItems: 'flex-end', paddingTop: 15 },
   chartColumn: { alignItems: 'center', flex: 1 },
   barPair: { height: 88, width: 41, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'center', gap: 4 },
   barBudget: { width: 15, borderTopLeftRadius: 4, borderTopRightRadius: 4, backgroundColor: '#DCE7DE', minHeight: 8 },
   barSpent: { width: 15, borderTopLeftRadius: 4, borderTopRightRadius: 4, backgroundColor: palette.green, minHeight: 8 },
-  chartMonth: { color: '#94A097', fontSize: 10, marginTop: 8 },
+  chartMonth: { color: palette.muted, fontSize: 13, marginTop: 8 },
   chartMonthCurrent: { color: palette.green, fontWeight: '700' },
-  chartAmount: { color: palette.ink, fontSize: 9, marginTop: 3, fontWeight: '600' },
-  chartCaption: { color: '#7C8981', fontSize: 10, marginTop: 10, textAlign: 'center' },
-  recentCard: { backgroundColor: palette.card, borderRadius: 16, paddingHorizontal: 14, borderWidth: 1, borderColor: '#EDF0EC' },
-  expenseRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#EEF1ED' },
-  expenseIcon: { width: 34, height: 34, borderRadius: 12, alignItems: 'center', justifyContent: 'center', marginRight: 10 },
+  chartAmount: { color: palette.ink, fontSize: 12, marginTop: 3, fontWeight: '600' },
+  chartCaption: { color: palette.muted, fontSize: 13, marginTop: 10, textAlign: 'center' },
+  recentCard: { backgroundColor: palette.card, borderRadius: 21, paddingHorizontal: 16, borderWidth: 1, borderColor: palette.line },
+  expenseRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 13, borderBottomWidth: 1, borderBottomColor: palette.line },
+  expenseIcon: { width: 42, height: 42, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginRight: 11 },
   expenseIconText: { fontSize: 12, color: palette.green, fontWeight: '700' },
   expenseMain: { flex: 1 },
-  expenseMerchant: { color: palette.ink, fontSize: 11, fontWeight: '700' },
-  expenseMeta: { color: '#8A968F', fontSize: 9, marginTop: 4 },
-  expenseAmount: { color: palette.ink, fontSize: 11, fontWeight: '700' },
+  expenseMerchant: { color: palette.ink, fontSize: 16, fontWeight: '700' },
+  expenseMeta: { color: palette.muted, fontSize: 13, marginTop: 3 },
+  expenseAmount: { color: palette.ink, fontSize: 15, fontWeight: '700' },
   noExpenses: { color: palette.muted, fontSize: 12, paddingVertical: 18 },
   emptyCard: { backgroundColor: palette.card, borderRadius: 16, padding: 18, borderWidth: 1, borderColor: palette.line },
-  emptyTitle: { color: palette.ink, fontSize: 15, fontWeight: '700' },
-  emptyText: { color: palette.muted, fontSize: 12, lineHeight: 18, marginTop: 6, marginBottom: 15 },
-  bottomNav: { height: 70, backgroundColor: '#FFFFFF', borderTopWidth: 1, borderTopColor: '#E8EDE8', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-around', paddingHorizontal: 4 },
-  navItem: { alignItems: 'center', justifyContent: 'center', minWidth: 54 },
+  emptyTitle: { color: palette.ink, fontSize: 18, fontWeight: '700' },
+  emptyText: { color: palette.muted, fontSize: 15, lineHeight: 22, marginTop: 6, marginBottom: 15 },
+  bottomNav: { minHeight: 68, backgroundColor: '#FFFFFF', borderTopWidth: 1, borderTopColor: palette.line, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-around', paddingHorizontal: 6 },
+  navItem: { alignItems: 'center', justifyContent: 'center', minWidth: 52, minHeight: 56, gap: 3 },
   navIcon: { color: '#9BA69F', fontSize: 18, height: 22 },
-  navLabel: { color: '#99A39C', fontSize: 8, marginTop: 2 },
+  navLabel: { color: palette.muted, fontSize: 12, fontWeight: '500' },
   navActive: { color: palette.green, fontWeight: '700' },
-  addTab: { width: 42, height: 42, borderRadius: 14, backgroundColor: palette.green, alignItems: 'center', justifyContent: 'center', marginTop: -17, shadowColor: '#254B3A', shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 4 },
+  addTab: { width: 48, height: 48, borderRadius: 17, backgroundColor: palette.green, alignItems: 'center', justifyContent: 'center' },
   addTabPlus: { color: '#FFFFFF', fontSize: 28, fontWeight: '300', lineHeight: 31 },
   introBlock: { marginBottom: 20 },
-  introTitle: { color: palette.ink, fontSize: 21, letterSpacing: -0.5, fontWeight: '700' },
-  introText: { color: palette.muted, fontSize: 12, lineHeight: 18, marginTop: 6 },
-  monthSummary: { backgroundColor: palette.greenWash, borderRadius: 16, padding: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 23 },
-  monthSummaryLabel: { color: '#668373', letterSpacing: 0.9, fontSize: 9, fontWeight: '700' },
-  monthSummaryAmount: { color: palette.ink, fontSize: 25, fontWeight: '700', marginTop: 5 },
-  monthBadge: { borderWidth: 1, borderColor: '#CADACD', borderRadius: 10, paddingHorizontal: 9, paddingVertical: 6 },
-  monthBadgeText: { color: palette.green, fontWeight: '700', letterSpacing: 0.5, fontSize: 9 },
-  formSectionTitle: { color: palette.ink, fontSize: 13, fontWeight: '700' },
+  introTitle: { color: palette.ink, fontSize: 24, letterSpacing: -0.6, fontWeight: '700' },
+  introText: { color: palette.muted, fontSize: 16, lineHeight: 23, marginTop: 6 },
+  monthSummary: { backgroundColor: '#20375D', borderRadius: 22, padding: 21, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 23 },
+  monthSummaryLabel: { color: '#C4D5ED', fontSize: 14, fontWeight: '600' },
+  monthSummaryAmount: { color: '#FFFFFF', fontSize: 30, fontWeight: '700', marginTop: 5 },
+  monthBadge: { backgroundColor: '#354E73', borderRadius: 10, paddingHorizontal: 9, paddingVertical: 6 },
+  monthBadgeText: { color: '#E5EFFF', fontWeight: '700', fontSize: 12 },
+  formSectionTitle: { color: palette.ink, fontSize: 18, fontWeight: '700' },
   budgetEditCard: { backgroundColor: palette.card, borderRadius: 14, borderWidth: 1, borderColor: '#EDF0EC', padding: 12, marginTop: 9 },
   budgetEditHeader: { flexDirection: 'row', alignItems: 'center' },
+  budgetCategoryIcon: { width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center', marginRight: 11 },
   budgetEditMark: { width: 9, height: 9, borderRadius: 5, marginRight: 9 },
   budgetEditMain: { flex: 1 },
-  budgetEditName: { color: palette.ink, fontSize: 11, fontWeight: '700' },
-  budgetEditSpent: { color: '#8B978F', fontSize: 9, marginTop: 4 },
+  budgetEditName: { color: palette.ink, fontSize: 16, fontWeight: '700' },
+  budgetEditSpent: { color: palette.muted, fontSize: 14, marginTop: 4 },
   budgetControls: { flexDirection: 'row', alignItems: 'center', marginTop: 10, gap: 8 },
-  budgetInputWrap: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: '#E4EAE4', borderRadius: 9, paddingHorizontal: 9, height: 36, width: 110 },
+  budgetInputWrap: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: palette.line, borderRadius: 10, paddingHorizontal: 10, height: 44, width: 120 },
   currencySymbol: { color: '#75847B', fontSize: 11, fontWeight: '600' },
-  budgetInput: { color: palette.ink, fontSize: 12, fontWeight: '600', padding: 0, flex: 1, textAlign: 'left', marginLeft: 3 },
+  budgetInput: { color: palette.ink, fontSize: 16, fontWeight: '600', padding: 0, flex: 1, marginLeft: 3 },
   saveBudgetButton: { flex: 1, alignItems: 'center', paddingHorizontal: 6, paddingVertical: 7, backgroundColor: '#F0F5F0', borderRadius: 8 },
-  saveBudgetText: { color: palette.green, fontSize: 9, fontWeight: '700' },
+  saveBudgetText: { color: palette.green, fontSize: 13, fontWeight: '700' },
   addCategoryCard: { backgroundColor: palette.card, borderRadius: 14, borderWidth: 1, borderColor: '#EDF0EC', padding: 12, marginTop: 9 },
-  textField: { borderColor: '#E5EBE5', borderWidth: 1, borderRadius: 10, height: 42, paddingHorizontal: 11, color: palette.ink, fontSize: 12 },
+  textField: { borderColor: palette.line, borderWidth: 1, borderRadius: 12, height: 48, paddingHorizontal: 12, color: palette.ink, fontSize: 16 },
   addBudgetRow: { flexDirection: 'row', gap: 8, marginTop: 8 },
   amountField: { flex: 1, flexDirection: 'row', alignItems: 'center' },
   amountEntry: { flex: 1, color: palette.ink, fontSize: 12, marginLeft: 4 },
   primaryButton: { minHeight: 48, backgroundColor: palette.green, borderRadius: 13, paddingHorizontal: 17, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 13 },
   primaryButtonCompact: { minHeight: 42, marginTop: 0, paddingHorizontal: 14, justifyContent: 'center' },
-  primaryButtonText: { color: '#FFFFFF', fontWeight: '700', fontSize: 12 },
+  primaryButtonText: { color: '#FFFFFF', fontWeight: '700', fontSize: 16 },
   primaryButtonArrow: { color: '#DDEAE0', fontSize: 18 },
   tipCard: { marginTop: 14, backgroundColor: '#F0F4EF', borderRadius: 12, padding: 12, flexDirection: 'row', alignItems: 'flex-start' },
   tipIcon: { color: palette.green, fontSize: 15, marginRight: 8 },
@@ -1135,19 +1136,19 @@ const styles = StyleSheet.create({
   notificationIconTextOver: { color: '#B9563E' },
   notificationMain: { flex: 1 },
   notificationTitleLine: { flexDirection: 'row', alignItems: 'center' },
-  notificationTitle: { color: palette.ink, fontSize: 11, fontWeight: '700', flex: 1 },
+  notificationTitle: { color: palette.ink, fontSize: 16, fontWeight: '700', flex: 1 },
   unreadDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: palette.green, marginLeft: 7 },
-  notificationMessage: { color: '#66776C', fontSize: 10, lineHeight: 15, marginTop: 5 },
-  notificationMeta: { color: '#9AA69F', fontSize: 8, marginTop: 7 },
+  notificationMessage: { color: palette.muted, fontSize: 14, lineHeight: 21, marginTop: 5 },
+  notificationMeta: { color: palette.muted, fontSize: 12, marginTop: 7 },
   receiptIntro: { marginBottom: 15 },
-  scanCard: { borderWidth: 1, borderColor: '#CAD8CD', borderStyle: 'dashed', borderRadius: 18, backgroundColor: '#FBFCF9', minHeight: 194, alignItems: 'center', justifyContent: 'center', padding: 16 },
-  cameraCircle: { width: 47, height: 47, borderRadius: 16, backgroundColor: palette.greenWash, alignItems: 'center', justifyContent: 'center' },
+  scanCard: { borderWidth: 1, borderColor: '#B9CADA', borderStyle: 'dashed', borderRadius: 22, backgroundColor: '#FFFFFF', minHeight: 194, alignItems: 'center', justifyContent: 'center', padding: 18, marginTop: 4 },
+  cameraCircle: { width: 60, height: 60, borderRadius: 20, backgroundColor: palette.greenWash, alignItems: 'center', justifyContent: 'center' },
   cameraGlyph: { color: palette.green, fontSize: 27, lineHeight: 30 },
-  scanTitle: { color: palette.ink, fontSize: 12, fontWeight: '700', marginTop: 10 },
-  scanSub: { color: '#87948C', fontSize: 9, marginTop: 4 },
+  scanTitle: { color: palette.ink, fontSize: 17, fontWeight: '700', marginTop: 10 },
+  scanSub: { color: palette.muted, fontSize: 14, marginTop: 4, textAlign: 'center' },
   photoActions: { flexDirection: 'row', gap: 8 },
   chooseButton: { borderWidth: 1, borderColor: '#D8E2D9', borderRadius: 9, paddingHorizontal: 11, paddingVertical: 8, marginTop: 12 },
-  chooseButtonText: { color: palette.green, letterSpacing: 0.5, fontSize: 8, fontWeight: '700' },
+  chooseButtonText: { color: palette.green, fontSize: 13, fontWeight: '700' },
   chooseButtonFilled: { backgroundColor: palette.green, borderColor: palette.green },
   chooseButtonFilledText: { color: '#FFFFFF' },
   receiptImage: { width: 84, height: 67, borderRadius: 7, backgroundColor: '#E8EDE8' },
@@ -1158,19 +1159,19 @@ const styles = StyleSheet.create({
   sampleReceiptTotal: { color: '#424B44', fontSize: 7, fontWeight: '700', marginTop: 2 },
   reviewHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 20, marginBottom: 9 },
   reviewBadge: { backgroundColor: '#F1F4EF', paddingHorizontal: 8, paddingVertical: 5, borderRadius: 7 },
-  reviewBadgeText: { color: '#7D8C81', fontSize: 7, letterSpacing: 0.4, fontWeight: '700' },
+  reviewBadgeText: { color: palette.muted, fontSize: 11, fontWeight: '700' },
   formCard: { backgroundColor: palette.card, borderWidth: 1, borderColor: '#EDF0EC', borderRadius: 15, paddingHorizontal: 13, paddingVertical: 2 },
   fieldBlock: { paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#EEF1ED' },
-  fieldLabel: { color: '#849188', fontSize: 8, fontWeight: '700', letterSpacing: 0.7, marginBottom: 7 },
+  fieldLabel: { color: palette.muted, fontSize: 13, fontWeight: '700', marginBottom: 7 },
   inputLine: { flexDirection: 'row', alignItems: 'center' },
   inputCurrency: { color: palette.ink, fontSize: 17, fontWeight: '600', marginRight: 3 },
-  fieldInput: { color: palette.ink, fontSize: 13, padding: 0, minHeight: 23, flex: 1 },
-  moneyInput: { fontSize: 19, fontWeight: '700' },
+  fieldInput: { color: palette.ink, fontSize: 17, padding: 0, minHeight: 28, flex: 1 },
+  moneyInput: { fontSize: 22, fontWeight: '700' },
   categoryChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
-  categoryChoice: { flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1, borderColor: '#E6EBE6', borderRadius: 8, paddingHorizontal: 7, paddingVertical: 6 },
+  categoryChoice: { flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1, borderColor: palette.line, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8 },
   categoryChoiceActive: { backgroundColor: '#EDF4EE', borderColor: '#B7CFBE' },
   choiceMark: { width: 6, height: 6, borderRadius: 3 },
-  categoryChoiceText: { color: '#7C8981', fontSize: 8 },
+  categoryChoiceText: { color: palette.muted, fontSize: 14 },
   categoryChoiceTextActive: { color: palette.green, fontWeight: '700' },
   privacyFootnote: { color: '#97A198', fontSize: 9, textAlign: 'center', marginTop: 13, marginBottom: 8 },
   signOutButton: { alignSelf: 'center', paddingVertical: 8, paddingHorizontal: 14 },
@@ -1239,7 +1240,7 @@ function App() {
   }
 
   if (!authReady && !isPreview) {
-    return <SafeAreaView style={styles.loading}><Text style={styles.loadingText}>Checking your household invitation…</Text></SafeAreaView>;
+    return <View style={styles.loading}><Text style={styles.loadingText}>Checking your household invitation…</Text></View>;
   }
   if (!authenticated && !isPreview) {
     return <AuthScreen onSignIn={handleSignIn} onConfirmPassword={handleConfirmPassword} needsNewPassword={newPasswordRequired} busy={authBusy} error={authError} />;
@@ -1247,4 +1248,9 @@ function App() {
   return <BudgetApp onSignOut={handleSignOut} />;
 }
 
-export default App;
+export default function RootApp() {
+  return <SafeAreaProvider><SystemSafeAreaView style={styles.safeArea} edges={['top', 'right', 'bottom', 'left']}>
+    <StatusBar style="dark" />
+    <App />
+  </SystemSafeAreaView></SafeAreaProvider>;
+}
